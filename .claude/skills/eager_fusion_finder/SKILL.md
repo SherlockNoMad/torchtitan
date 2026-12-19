@@ -52,7 +52,7 @@ def capture():
 ```
 
 `configure_capture` subclasses the recipe's trainer class (verified with
-`Trainer`; untested with other subclasses such as `FluxTrainer`). It profiles step 5 into `$OUT/profile/`, turns accelerator graphs off (replay hides
+`Trainer` and `FluxTrainer`). It profiles step 5 into `$OUT/profile/`, turns accelerator graphs off (replay hides
 the labels), and clears `model.local_compile.regions` so that the glue of today's
 compiled regions shows too (the recipe's list goes to `recipe_local_compile.json`).
 
@@ -168,6 +168,8 @@ Other fields:
 - Check `recipe_local_compile.json` and in-flight PRs (search the function's name
   and its module's): a function a default `local_compile` region already compiles,
   or a PR is about to replace, leaves little for a kernel override.
+- Check `references/sweep_results.md`: the points already declared across the
+  models, with their gains, and the functions already sized and ruled out.
 - A kernel replaces everything the decorated function runs, so keep annotations
   out of it: `remat.recompute_needs_tensor`, an `spmd.local_map` boundary or
   other bookkeeping inside the function would be skipped. Put the override on the
