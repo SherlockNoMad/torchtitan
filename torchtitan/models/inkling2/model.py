@@ -13,6 +13,7 @@ import torch_remat as remat
 from torch import nn
 
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile, LocalCompileConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.models.base.model import FlopsEstimator
@@ -102,6 +103,24 @@ def _mix_blocks(
         return out_TQD
 
 
+@kernel_override("inkling2_message_gate_input")
+def _message_gate_input(
+    x_TD: torch.Tensor, message_TD: torch.Tensor, *, eps: float, dtype: torch.dtype
+) -> torch.Tensor:
+    """RMS-normalize ``x_TD`` and ``message_TD``, concatenate them, cast to ``dtype``.
+
+    The ``inkling2_message_gate_input`` kernel override point: the input of
+    ``Inkling2MessageGate``'s down projection. ``x_TD`` and ``message_TD`` are
+    [T, D] (float32 in Mini's recurrent passes); the output is [T, 2 * D] in
+    ``dtype``, the down projection's weight dtype. Each half is
+    ``xf * rsqrt(mean(xf * xf) + eps)`` with ``xf = input.float()``, computed in
+    float32 (eager CUDA computes the mean as the sum times ``float32(1 / D)``)
+    and rounded once to ``dtype``. Backward returns the gradients of ``x_TD``
+    and ``message_TD`` in their dtypes.
+    """
+    return torch.cat((_normalize(x_TD, eps), _normalize(message_TD, eps)), -1).to(dtype)
+
+
 class Inkling2MessageGate(Module):
     """Mix one previous-pass message into a recurrent layer's input."""
 
@@ -120,10 +139,11 @@ class Inkling2MessageGate(Module):
         self.eps = config.eps
 
     def forward(self, x_TD: torch.Tensor, message_TD: torch.Tensor) -> torch.Tensor:
-        inputs = torch.cat(
-            (_normalize(x_TD, self.eps), _normalize(message_TD, self.eps)), -1
+        gate_TG = self.down_proj(
+            _message_gate_input(
+                x_TD, message_TD, eps=self.eps, dtype=self.down_proj.weight.dtype
+            )
         )
-        gate_TG = self.down_proj(inputs.to(self.down_proj.weight.dtype))
         remat.recompute_needs_tensor(gate_TG)
         with torch.autocast(x_TD.device.type, enabled=False):
             gate_TG = gate_TG.float()
