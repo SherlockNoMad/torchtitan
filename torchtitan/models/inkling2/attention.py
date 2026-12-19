@@ -21,6 +21,7 @@ from torch.nn.attention.flex_attention import (
 )
 from torch.utils.checkpoint import checkpoint
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import compile
 from torchtitan.models.common.attention import (
     Attention,
@@ -89,9 +90,27 @@ def _dynamic_convolution(
     return ((conv_TD + x_TD.float()) / math.sqrt(2 * kernel_size + 1)).to(x_TD.dtype)
 
 
-def _clip(x: torch.Tensor, threshold: float) -> torch.Tensor:
-    norm = torch.linalg.vector_norm(x, dim=-1, keepdim=True)
-    return x * (threshold / (norm + 1e-6)).clamp(max=1.0)
+@kernel_override("inkling2_l2_clip")
+def _clip(
+    x: torch.Tensor, threshold: float, *, scale: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Scale ``x``, then clip the L2 norm over its last dim to ``threshold``.
+
+    The ``inkling2_l2_clip`` kernel override point, for queries (scaled by
+    ``q_scale``), relative states (scaled by ``rel_scale``) and keys
+    (unscaled). ``x`` is [T, heads, width] and ``scale`` is [heads, width] or
+    None. With ``y = x.float() * scale.float()``, or ``y = x.float()``::
+
+        out = y * min(1, threshold * reciprocal(norm(y) + 1e-6))
+
+    rounded once to ``x.dtype``. The L2 norm (eager:
+    ``torch.linalg.vector_norm``), reciprocal, clamp and products are float32;
+    eager computes ``threshold / t`` as ``reciprocal(t) * threshold``.
+    Backward returns the gradients of ``x`` and ``scale`` in their dtypes.
+    """
+    y = x.float() if scale is None else x.float() * scale.float()
+    norm = torch.linalg.vector_norm(y, dim=-1, keepdim=True)
+    return (y * (threshold / (norm + 1e-6)).clamp(max=1.0)).to(x.dtype)
 
 
 def _projected_flex_attention(
@@ -267,12 +286,8 @@ class Inkling2Attention(Attention):
         q_THN = self.wq(q_TD).unflatten(-1, (c.n_heads, c.head_dim))
         r_THR = self.wr(q_TD).unflatten(-1, (c.n_heads, c.d_rel))
         remat.recompute_needs_tensor(q_THN, r_THR)
-        q_THN = _clip(q_THN.float() * self.q_scale.float(), c.qk_l2_clip_threshold).to(
-            q_THN.dtype
-        )
-        r_THR = _clip(
-            r_THR.float() * self.rel_scale.float(), c.rel_l2_clip_threshold
-        ).to(r_THR.dtype)
+        q_THN = _clip(q_THN, c.qk_l2_clip_threshold, scale=self.q_scale)
+        r_THR = _clip(r_THR, c.rel_l2_clip_threshold, scale=self.rel_scale)
         k_proj_TD = self.wk(k_TD)
         v_proj_TD = self.wv(v_TD)
         if self.wk_taps is not None and self.wv_taps is not None:
@@ -300,7 +315,7 @@ class Inkling2Attention(Attention):
             k_proj_TD = short_convolution(k_proj_TD, self.k_conv_weight, positions)
             v_proj_TD = short_convolution(v_proj_TD, self.v_conv_weight, positions)
         k_TJN = k_proj_TD.unflatten(-1, (c.n_kv_heads, c.head_dim))
-        k_TJN = _clip(k_TJN.float(), c.qk_l2_clip_threshold).to(k_TJN.dtype)
+        k_TJN = _clip(k_TJN, c.qk_l2_clip_threshold)
         v_TJN = F.rms_norm(
             v_proj_TD.unflatten(-1, (c.n_kv_heads, c.head_dim)),
             (c.head_dim,),
