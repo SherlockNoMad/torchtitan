@@ -13,8 +13,10 @@ Reads ``graph.jsonl.gz`` and ``profile/iteration_<step>/rank0_trace.json[.gz]``
 node, in graph order) and ``step_budget.json``, and prints the step budget.
 
 Categories: ``gemm``, ``attention``, ``fused_moe`` (Dist-MoE's fused ops),
-``collective`` (including the send-buffer packs of bucketed collectives), ``glue``
-(any other node that launches kernels), ``no_kernel`` and ``input``.
+``collective`` (including the send-buffer packs of bucketed collectives), ``infra``
+(eager captures: backward work of hooks and of torch.distributed's autograd
+Functions, e.g. FSDP2's), ``glue`` (any other node that launches kernels),
+``no_kernel`` and ``input``. Attention Gym's ops count as ``attention``.
 
 A kernel is attributed through its CUDA launch call (same ``correlation`` id) to
 the innermost node label enclosing the launch on the launching thread. Kernels
@@ -44,6 +46,14 @@ _GEMMS = {
     "aten._scaled_mm_v2",
     "aten._scaled_grouped_mm",
     "aten._scaled_grouped_mm_v2",
+    # In-place accumulating variants (e.g. MXFP8 weight-gradient accumulation).
+    "aten.addmm_",
+    "aten.baddbmm_",
+    "aten._scaled_addmm",
+    "aten._scaled_addmm_",
+    # Compute-bound like a GEMM: a glue kernel cannot absorb a convolution.
+    "aten.convolution",
+    "aten.convolution_backward",
 }
 _ATTENTION = (
     "flex_attention",
@@ -96,6 +106,16 @@ def _nbytes(t: dict, symbols: dict) -> int | None:
 def _is_collective(target: str) -> bool:
     return (
         target.startswith(("_c10d_functional.", "c10d_functional.", "_dtensor."))
+        # Eager captures: ProcessGroup collectives, and FSDP2's packing of the
+        # collectives' buffers.
+        or target.startswith(
+            (
+                "c10d.",
+                "fsdp.all_gather_copy_in.",
+                "fsdp.split_with_sizes_copy.",
+                "fsdp.chunk_cat",
+            )
+        )
         or "wait_tensor" in target
         or (target.startswith("torchtitan.") and "token_exchange" in target)
     )
@@ -107,8 +127,13 @@ def _category(node: dict, user_targets: list[str], kernel_names: set[str]) -> st
         return "input"
     if target.rsplit(".", 1)[0] in _GEMMS:
         return "gemm"
-    if any(a in target.lower() for a in _ATTENTION) or any(
-        "flex" in k for k in kernel_names
+    if (
+        any(a in target.lower() for a in _ATTENTION)
+        # Compiled flex attention: Triton ("flex") or FA4 ("flash_attn") kernels.
+        or any("flex" in k or "flash_attn" in k for k in kernel_names)
+        # Attention Gym's ops: (linear) attention kernels and their short
+        # convolutions and gates.
+        or target.startswith("attn_gym.")
     ):
         return "attention"
     if target.startswith("dist_moe.") and not target.startswith("dist_moe.prepare_"):
@@ -125,7 +150,13 @@ def _category(node: dict, user_targets: list[str], kernel_names: set[str]) -> st
         )
     ):
         return "collective"
-    return "glue" if kernel_names else "no_kernel"
+    if not kernel_names:
+        return "no_kernel"
+    # Eager captures: glue that hooks or torch.distributed's autograd.Functions
+    # (FSDP2's post-backward) run in backward is not the model's.
+    if node.get("issuer") in ("hook", "distributed_function"):
+        return "infra"
+    return "glue"
 
 
 def _busy_us(intervals: list[tuple[float, float]]) -> float:
@@ -138,12 +169,16 @@ def _busy_us(intervals: list[tuple[float, float]]) -> float:
 
 
 def _load_trace(capture_dir: str) -> list[dict]:
-    paths = glob.glob(
-        os.path.join(capture_dir, "profile", "iteration_*", "rank0_trace.json*")
-    )
-    if not paths:
+    def traces(rank: str) -> list[str]:
+        return glob.glob(
+            os.path.join(capture_dir, "profile", "iteration_*", f"{rank}_trace.json*")
+        )
+
+    # Rank 0's, or the one rank's of an eager capture of a later pipeline stage.
+    paths = traces("rank0") or traces("rank*")
+    if not paths or len({os.path.basename(p).split("_")[0] for p in paths}) > 1:
         raise FileNotFoundError(
-            f"no profile/iteration_*/rank0_trace.json* in {capture_dir}"
+            f"no profile/iteration_*/rank0_trace.json*, nor one rank's, in {capture_dir}"
         )
     path = max(paths, key=lambda p: int(re.search(r"iteration_(\d+)", p).group(1)))
     with (gzip.open if path.endswith(".gz") else open)(path, "rt") as f:

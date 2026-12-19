@@ -323,11 +323,16 @@ def _break_cycles(
         assert cut_now, "a cycle through instances with no member to cut"
 
 
-def find_regions(root: str) -> tuple[float, list[dict]]:
+def find_regions(root: str, *, patterns: bool = True) -> tuple[float, list[dict]]:
     """The profit floor and the regions of the capture in ``root``, in the order
     the lift passes run, each with its ``Pattern`` (or None), the node names of its
     instances (``members``) and their measured and ideal time
-    (``instance_stats``)."""
+    (``instance_stats``).
+
+    Without ``patterns`` (callers that don't lift), no ``Pattern`` is built or
+    matched: instances group by their Weisfeiler-Lehman signature alone, and the
+    regions go by gap. ``Pattern.match`` backtracks without bound on large eager
+    instances of many alike members."""
     with gzip.open(os.path.join(root, "graph.jsonl.gz"), "rt") as f:
         nodes = {r["name"]: r for r in map(json.loads, f)}
     with open(os.path.join(root, "node_table.csv")) as f:
@@ -512,13 +517,43 @@ def find_regions(root: str) -> tuple[float, list[dict]]:
             return None
 
     # Instances with the same topology are one region: the first instance's Pattern
-    # matches each. Instances whose members are joined only through a storage have
-    # no pattern; they are one region when their match keys are the same.
-    groups_by_keys = defaultdict(list)  # sorted member skeletons -> [(pattern, group)]
-    for members in instances:
-        pattern = pattern_of(members)
+    # matches each, and only instances with the same signature are tried. Instances
+    # whose members are joined only through a storage have no pattern; they are one
+    # region when their match keys are the same. Without patterns, instances with
+    # the same signature are one region.
+    def signature(members: list[str]) -> str:
+        """Weisfeiler-Lehman labels of the members over the instance's tensor
+        edges: equal for instances that match. Keying by it spares ``match`` the
+        instances with the same ops wired differently, on which its search
+        backtracks (large eager instances with many alike members)."""
         within = set(members)
-        entries = groups_by_keys[json.dumps(sorted(skeleton(m)[0] for m in members))]
+        label: dict[str, Any] = {m: skeleton(m)[0] for m in members}
+        for _ in range(3):
+            label = {
+                m: hash(
+                    (
+                        label[m],
+                        tuple(
+                            label[i] if i in within else None for i in skeleton(m)[1]
+                        ),
+                        tuple(
+                            sorted(hash(label[u]) for u in fx_users[m] if u in within)
+                        ),
+                    )
+                )
+                for m in members
+            }
+        return json.dumps(sorted(label.values()))
+
+    groups_by_keys = defaultdict(list)  # key -> [(pattern, group)]
+    for members in instances:
+        pattern = pattern_of(members) if patterns else None
+        within = set(members)
+        if pattern is None and patterns:
+            key = json.dumps(sorted(skeleton(m)[0] for m in members))
+        else:
+            key = signature(members)
+        entries = groups_by_keys[key]
         for other, group in entries:
             if (pattern is None) != (other is None):
                 continue
@@ -565,6 +600,11 @@ def find_regions(root: str) -> tuple[float, list[dict]]:
     # matches nodes of its instances, unless both match nodes of each other's: then
     # the one with the larger gap goes first. Otherwise regions go by gap.
     regions.sort(key=lambda r: -r["gap_ms"])
+    floor_ms = max(_FLOOR_MS, _FLOOR_PCT_OF_BUSY / 100 * budget["gpu_busy_ms"])
+    if not patterns:
+        for i, r in enumerate(regions):
+            r["id"] = f"r{i:03d}"
+        return floor_ms, regions
     region_of = {m: k for k, r in enumerate(regions) for ms in r["members"] for m in ms}
     by_target = defaultdict(list)
     for name in nodes:
@@ -601,7 +641,6 @@ def find_regions(root: str) -> tuple[float, list[dict]]:
     regions = [regions[k] for k in ordered]
     for i, r in enumerate(regions):
         r["id"] = f"r{i:03d}"
-    floor_ms = max(_FLOOR_MS, _FLOOR_PCT_OF_BUSY / 100 * budget["gpu_busy_ms"])
     return floor_ms, regions
 
 
