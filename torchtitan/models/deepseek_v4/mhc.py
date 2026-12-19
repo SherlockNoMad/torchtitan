@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.models.base.module import Module
 
 
@@ -119,6 +120,37 @@ class HcPre(Module):
         return y.to(dtype), post, comb
 
 
+@kernel_override("deepseek_v4_hc_post")
+def _hc_post(
+    x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor
+) -> torch.Tensor:
+    """HC post mixing: ``y[t, j] = post[t, j] * x[t] + sum_i comb[t, i, j] * residual[t, i]``.
+
+    Kernel contract (M = hc_mult):
+
+    - Inputs: ``x`` ``[T, D]`` and ``residual`` ``[T, M, D]`` in the stream
+      dtype (bf16 in mixed-precision training); ``post`` ``[T, M]`` and
+      ``comb`` ``[T, M, M]`` in float32 (from ``HcPre``).
+    - Output: ``[T, M, D]`` in ``x.dtype``. Both products and the sum over
+      ``i`` are float32 (the bf16 operands are promoted exactly), the two
+      terms are added in float32, and the result is rounded once to
+      ``x.dtype``.
+    - Backward: gradients for all four inputs. With ``g`` the output gradient
+      promoted to float32: ``grad_x[t] = sum_j post[t, j] * g[t, j]`` and
+      ``grad_residual[t, i] = sum_j comb[t, i, j] * g[t, j]``, each summed in
+      float32 and rounded once to its input's dtype;
+      ``grad_post[t, j] = sum_d g[t, j, d] * x[t, d]`` and
+      ``grad_comb[t, i, j] = sum_d g[t, j, d] * residual[t, i, d]`` in
+      float32.
+    """
+    # Sum over the residual's branch axis i: dim 1 of the [T, M, M, D] product
+    # (dim 2 in the reference's [B, S, M, M, D] layout).
+    y = post.unsqueeze(-1) * x.unsqueeze(-2) + torch.sum(
+        comb.unsqueeze(-1) * residual.unsqueeze(-2), dim=1
+    )
+    return y.type_as(x)
+
+
 class HcPost(Module):
     """Expand a single-branch output back to HC branches with residual mixing."""
 
@@ -141,13 +173,7 @@ class HcPost(Module):
         Returns:
             Hidden states of shape ``[T, hc_mult, D]``.
         """
-        # y[j] = post[j] * x + sum_i comb[i, j] * residual[i]: sum over the
-        # residual's branch axis (dim 1 of the [T, hc_mult, hc_mult, D] product;
-        # dim 2 in the reference's [B, S, hc_mult, hc_mult, D] layout).
-        y = post.unsqueeze(-1) * x.unsqueeze(-2) + torch.sum(
-            comb.unsqueeze(-1) * residual.unsqueeze(-2), dim=1
-        )
-        return y.type_as(x)
+        return _hc_post(x, residual, post, comb)
 
 
 class HcHead(Module):
