@@ -12,6 +12,7 @@ import torch
 import torch_remat as remat
 from torch.distributed._functional_collectives import all_to_all_single
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import maybe_set_sparse_mesh, spmd_mesh_group
 from torchtitan.models.base.module import Module
@@ -668,6 +669,40 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
         )
 
 
+@kernel_override("moe_unpermute_and_unpad")
+def _unpermute_and_unpad(
+    routed_output_RD: torch.Tensor,
+    permuted_indices: torch.Tensor,
+    *,
+    input_shape: torch.Size,
+) -> torch.Tensor:
+    """Undo torchao's ``permute_and_pad``: restore rank-major order, drop padding.
+
+    Kernel contract (P = padded rows, R = ``input_shape[0]`` rows before
+    the permute, D = ``input_shape[1]``):
+
+    - Inputs: ``routed_output_RD`` ``[P, D]``, the expert outputs in the
+      padded expert-major order (bf16 in mixed-precision training);
+      ``permuted_indices``, the int32 ``[P]`` input row of each padded row
+      from the permute: every row in ``[0, R)`` exactly once, -1 for padding
+      rows; ``input_shape``, ``(R, D)``.
+    - Output ``[R, D]`` in the input dtype:
+      ``out[permuted_indices[p]] = routed_output_RD[p]`` for every ``p``
+      with ``permuted_indices[p] >= 0``. Each output row is written exactly
+      once (a copy, no accumulation); padding rows are dropped.
+    - Backward: the gradient of ``routed_output_RD`` only:
+      ``grad_output[permuted_indices[p]]`` for real rows and zero for padding
+      rows (the reference gathers from the output gradient with a zero row
+      appended).
+    """
+    # permute_and_pad appends a zero sentinel row that padding rows index;
+    # scatter into it too, then strip it.
+    num_rows, *feature_shape = input_shape
+    out_unpermuted_RD = routed_output_RD.new_empty((num_rows + 1, *feature_shape))
+    out_unpermuted_RD[permuted_indices, :] = routed_output_RD
+    return out_unpermuted_RD[:-1]
+
+
 class TorchAOTokenDispatcher(AllToAllTokenDispatcher):
     """Token dispatcher with token group padding for quantized grouped GEMMs.
 
@@ -793,12 +828,9 @@ class TorchAOTokenDispatcher(AllToAllTokenDispatcher):
         )
 
     def _unpermute(self, routed_output_RD, input_shape, permuted_indices):
-        # permute_and_pad appends a zero sentinel row that padding rows index;
-        # scatter into it too, then strip it.
-        num_rows, *feature_shape = input_shape
-        out_unpermuted_RD = routed_output_RD.new_empty((num_rows + 1, *feature_shape))
-        out_unpermuted_RD[permuted_indices, :] = routed_output_RD
-        return out_unpermuted_RD[:-1]
+        return _unpermute_and_unpad(
+            routed_output_RD, permuted_indices, input_shape=input_shape
+        )
 
 
 @dataclass(frozen=True, kw_only=True)
