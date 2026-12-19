@@ -17,6 +17,7 @@ from torch.distributed._functional_collectives import all_reduce, wait_tensor
 from torch.distributed.tensor import DTensor, Replicate
 
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.spmd_types import spmd_mesh_group, spmd_mesh_size
 from torchtitan.models.base.module import Module
@@ -380,6 +381,86 @@ def _sparse_indexer_teacher_chunk(
     return logits_THK.exp().sum(dim=1) / num_heads
 
 
+@kernel_override("sparse_indexer_teacher")
+def _sparse_indexer_teacher(
+    q_THD: torch.Tensor,
+    cmp_k_SD: torch.Tensor,
+    topk_indices_TK: torch.Tensor,
+    gather_TK: torch.Tensor,
+    attn_lse_TH: torch.Tensor,
+    padding_mask_T: torch.Tensor | None,
+    *,
+    softmax_scale: float,
+    num_heads: int,
+    chunk_size: int,
+) -> torch.Tensor:
+    """Head-summed attention probabilities of the selected keys, divided by ``num_heads``.
+
+    ``p[t, k] = sum_h exp(softmax_scale * q[t, h] . cmp_k[gather[t, k]] - lse[t, h]) / num_heads``
+    for valid slots, 0 elsewhere.
+
+    Kernel contract (H = local heads, ``num_heads`` = all heads, so
+    ``H = num_heads / tp``; K = selected slots per query; S = key pool):
+
+    - Inputs: ``q_THD`` ``[T, H, D]`` and ``cmp_k_SD`` ``[S, D]`` in the same
+      dtype (bf16 in mixed-precision training); ``topk_indices_TK`` int32
+      ``[T, K]`` (-1 marks an unused slot); ``gather_TK`` int32 ``[T, K]``,
+      each slot's row of ``cmp_k_SD`` (0 for unused slots);
+      ``attn_lse_TH`` ``[T, H]``, the main attention kernel's log-sum-exp
+      (used in float32); ``padding_mask_T`` bool ``[T]`` (True: padding) or
+      ``None``. A slot is valid when its index is ``>= 0`` and its token is
+      not padding. ``chunk_size`` only bounds the reference's gathered keys
+      and logits per step; a kernel may ignore it.
+    - Output: float32 ``[T, K]``, ``0`` for invalid slots. The ``q . k``
+      logits accumulate in float32 (the reference runs a bf16 GEMM with
+      float32 output on CUDA, a float32 einsum elsewhere and in
+      batch-invariant mode); the scale, subtraction, exp, head sum and
+      division are float32.
+    - No backward: the teacher target is computed without grad. The caller
+      sums the output over tensor-parallel ranks.
+    """
+    # One bf16/fp16 GEMM that sums in fp32: ~2.5x faster than the fp32 einsum below
+    # (GB300), and the keys are gathered at half the size. aten::bmm.dtype has no CPU
+    # kernel. cmp_k_SD already has q's dtype: gather_attn requires it.
+    use_fp32_output_bmm = (
+        q_THD.is_cuda
+        and q_THD.dtype in (torch.bfloat16, torch.float16)
+        # TODO: batch-invariant mode overrides only aten::bmm (cuBLAS's out_dtype
+        # GEMM isn't batch-invariant), so it takes the fp32 einsum. A bf16-input,
+        # fp32-output bmm in batch_invariant_ops would let it take this path.
+        and not is_in_batch_invariant_mode()
+    )
+    targets = []
+    # Bound gathered keys and fp32 logits by chunk_size, not context length.
+    with torch.autocast(device_type=q_THD.device.type, enabled=False):
+        for start in range(0, q_THD.size(0), chunk_size):
+            stop = start + chunk_size
+            valid_TK = topk_indices_TK[start:stop] >= 0
+            if padding_mask_T is not None:
+                valid_TK = valid_TK & ~padding_mask_T[start:stop, None]
+            keys_TKD = cmp_k_SD[gather_TK[start:stop]]
+            if use_fp32_output_bmm:
+                logits_THK = torch.bmm(
+                    q_THD[start:stop],
+                    keys_TKD.transpose(-1, -2),
+                    out_dtype=torch.float32,
+                )
+            else:
+                logits_THK = torch.einsum(
+                    "thd,tkd->thk", q_THD[start:stop].float(), keys_TKD.float()
+                )
+            targets.append(
+                _sparse_indexer_teacher_chunk(
+                    logits_THK=logits_THK,
+                    attn_lse_TH=attn_lse_TH[start:stop],
+                    valid_TK=valid_TK,
+                    softmax_scale=softmax_scale,
+                    num_heads=num_heads,
+                )
+            )
+    return torch.cat(targets)
+
+
 class SparseIndexerLoss(AuxLoss):
     """Distill selected compressed attention using the main kernel's LSE.
 
@@ -432,47 +513,17 @@ class SparseIndexerLoss(AuxLoss):
         gather_TK = compressed_gather_indices(
             topk_indices_TK, attention_metadata, self.compress_ratio
         )
-
-        # One bf16/fp16 GEMM that sums in fp32: ~2.5x faster than the fp32 einsum below
-        # (GB300), and the keys are gathered at half the size. aten::bmm.dtype has no CPU
-        # kernel. cmp_k_SD already has q's dtype: gather_attn requires it.
-        use_fp32_output_bmm = (
-            q_THD.is_cuda
-            and q_THD.dtype in (torch.bfloat16, torch.float16)
-            # TODO: batch-invariant mode overrides only aten::bmm (cuBLAS's out_dtype
-            # GEMM isn't batch-invariant), so it takes the fp32 einsum. A bf16-input,
-            # fp32-output bmm in batch_invariant_ops would let it take this path.
-            and not is_in_batch_invariant_mode()
+        p_TK = _sparse_indexer_teacher(
+            q_THD,
+            cmp_k_SD,
+            topk_indices_TK,
+            gather_TK,
+            attn_lse_TH,
+            padding_mask_T,
+            softmax_scale=self.softmax_scale,
+            num_heads=self.num_heads,
+            chunk_size=self.chunk_size,
         )
-        targets = []
-        # Bound gathered keys and fp32 logits by chunk_size, not context length.
-        with torch.autocast(device_type=q_THD.device.type, enabled=False):
-            for start in range(0, q_THD.size(0), self.chunk_size):
-                stop = start + self.chunk_size
-                valid_TK = topk_indices_TK[start:stop] >= 0
-                if padding_mask_T is not None:
-                    valid_TK = valid_TK & ~padding_mask_T[start:stop, None]
-                keys_TKD = cmp_k_SD[gather_TK[start:stop]]
-                if use_fp32_output_bmm:
-                    logits_THK = torch.bmm(
-                        q_THD[start:stop],
-                        keys_TKD.transpose(-1, -2),
-                        out_dtype=torch.float32,
-                    )
-                else:
-                    logits_THK = torch.einsum(
-                        "thd,tkd->thk", q_THD[start:stop].float(), keys_TKD.float()
-                    )
-                targets.append(
-                    _sparse_indexer_teacher_chunk(
-                        logits_THK=logits_THK,
-                        attn_lse_TH=attn_lse_TH[start:stop],
-                        valid_TK=valid_TK,
-                        softmax_scale=self.softmax_scale,
-                        num_heads=self.num_heads,
-                    )
-                )
-        p_TK = torch.cat(targets)
         tp_group = spmd_mesh_group("tp")
         if tp_group is not None:
             p_TK = wait_tensor(all_reduce(p_TK, "sum", tp_group))
