@@ -67,11 +67,13 @@ def _nvfp4_grouped_mm(
     Casts (NVFP4: E2M1 values, one E4M3 scale per 16 values along the GEMM's
     contraction dim, and an FP32 tensorwise scale ``amax / (448 * 6)`` per
     expert group). With ``S = (448 * 6) / amax`` in FP32 (correctly rounded;
-    1 when ``amax`` is 0), a block of 16 values with largest magnitude ``vmax``
-    gets the scale ``e4m3(min(vmax * (S / 6), 448))``, and each value is
-    multiplied by the approximate reciprocal of ``scale / S``, clamped to +-6
-    and cast to E2M1: round to nearest even (``cvt.rn.satfinite.e2m1x2.f32``)
-    or, where stated, stochastically (``cvt.rs.satfinite.e2m1x4.f32``).
+    1 when ``amax`` is 0), a block (16 values; 16 x 16 for the weight) with
+    largest magnitude ``vmax`` gets the scale ``e4m3(min(vmax * (S / 6), 448))``.
+    Each value is multiplied by the reciprocal of ``scale * (1 / S)``
+    (approximate for the input and the output gradient, correctly rounded for
+    the weight), clamped to +-6 and cast to E2M1: round to nearest even
+    (``cvt.rn.satfinite.e2m1x2.f32``) or, where stated, stochastically
+    (``cvt.rs.satfinite.e2m1x4.f32``).
 
     - FPROP: the input rowwise, without RHT, ``amax`` per group; the weight in
       16 x 16 blocks, ``amax`` per expert (one cast serves FPROP and DGRAD).
