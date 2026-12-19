@@ -15,6 +15,7 @@ from typing import Literal
 import spmd_types as spmd
 import torch
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.models.base.module import Module
 
@@ -453,7 +454,9 @@ class ComplexVisionRoPE(RoPE):
                     "ComplexVisionRoPE does not support frequency scaling."
                 )
 
+    # No local_compile region covers this rotation: RoPE.forward runs eagerly.
     @staticmethod
+    @kernel_override("complex_vision_rope")
     def apply_rotary_emb(
         query: torch.Tensor,
         key: torch.Tensor | None,
@@ -461,6 +464,30 @@ class ComplexVisionRoPE(RoPE):
         *,
         inverse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Rotate the vision query and key by the per-token 2D rotation.
+
+        Kernel contract (``complex_vision_rope``), with ``Dh`` the head dim:
+
+        - ``query``: ``[T, H, Dh]`` (bf16 in training), ``H`` the rank-local
+          heads. ``key``: the same shape and dtype, or ``None``.
+        - ``rope_cache``: complex64 ``[T, 1, Dh / 2]`` from ``_reshape_cache``,
+          one unit rotation ``c + i s`` per adjacent pair ``(x[2j], x[2j + 1])``
+          and token (the column/row layout is already applied), broadcast
+          over heads; it does not require grad.
+        - Each of ``query`` and ``key`` becomes, in float32,
+          ``out[2j] = x[2j] * c[j] - x[2j + 1] * s[j]`` and
+          ``out[2j + 1] = x[2j] * s[j] + x[2j + 1] * c[j]`` with ``x`` upcast
+          to float32 (one complex64 multiply), cast once to the input dtype.
+          Eager CUDA rounds the ``s`` products to float32 and fuses the ``c``
+          products: ``fma(x[2j], c, -(x[2j + 1] * s))`` and
+          ``fma(x[2j + 1], c, x[2j] * s)``.
+          ``inverse=True`` rotates by ``conj(rope_cache)`` (``s -> -s``).
+        - Returns ``out_query`` if ``key`` is ``None``, else
+          ``(out_query, out_key)``.
+        - Backward: for each of ``query`` and ``key``, the output gradient
+          upcast to float32 and rotated by the conjugate (the same formula
+          with ``s -> -s``), cast once to the input dtype.
+        """
         return ComplexRoPE.apply_rotary_emb(query, key, rope_cache, inverse=inverse)
 
     def _precompute_cache(self) -> torch.Tensor:
