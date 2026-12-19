@@ -11,6 +11,7 @@ import torch
 import torch_remat as remat
 from torch.export import register_dataclass
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
 from torchtitan.models.common.attention import (
@@ -292,6 +293,41 @@ class CompressedSparseAttention(DSV4InnerAttention):
         )
 
 
+@kernel_override("deepseek_v4_inverse_partial_rope")
+def _inverse_partial_rope(
+    o: torch.Tensor,
+    positions: torch.Tensor | None,
+    *,
+    rope: RoPE,
+    rope_head_dim: int,
+) -> torch.Tensor:
+    """Undo the rotation of the last ``rope_head_dim`` channels of the attention output.
+
+    Kernel contract (D = head_dim, R = rope_head_dim):
+
+    - Inputs: ``o`` ``[T, H, D]`` (local heads), bf16 in mixed-precision
+      training. It is the sparse attention kernel's head-major output
+      (``[H, T, D]`` storage, strides ``(D, T * D, 1)``), so not contiguous.
+      ``positions`` int64 ``[T]``, or ``None`` for ``0 .. T-1``; ``rope``, the
+      layer's RoPE module. Every flavor uses ``ComplexRoPE``, whose
+      ``rope.cache`` is the complex64 table ``[max_context_length, R / 2]`` of
+      ``exp(i * position * inv_freq)``.
+    - Output: contiguous ``[T, H, D]`` in ``o.dtype`` (the caller views it as
+      ``[T, groups, -1]``). Channels ``[0, D - R)`` are copied. In channels
+      ``[D - R, D)`` each pair ``(x[2k], x[2k + 1])`` is multiplied, as the
+      complex number ``x[2k] + i * x[2k + 1]``, by
+      ``conj(rope.cache[positions[t], k])`` in float32 and rounded once to
+      ``o.dtype``.
+    - Backward: the gradient for ``o``. Copied channels pass the output
+      gradient through; rotated channels rotate it by
+      ``rope.cache[positions[t], k]`` (the forward angle) in float32 and round
+      once to ``o.dtype``.
+    """
+    o_nope, o_rope = torch.split(o, [o.size(-1) - rope_head_dim, rope_head_dim], dim=-1)
+    o_rope = rope(o_rope, positions=positions, inverse=True)
+    return torch.cat([o_nope, o_rope], dim=-1)
+
+
 class DeepSeekV4Attention(Attention):
     """DeepSeek V4 attention wrapper around sparse inner attention.
 
@@ -503,9 +539,7 @@ class DeepSeekV4Attention(Attention):
                 attention_metadata=attention_metadata,
             )
 
-        o_nope, o_rope = torch.split(o, [self.head_dim - rd, rd], dim=-1)
-        o_rope = self.rope(o_rope, positions=positions, inverse=True)
-        o = torch.cat([o_nope, o_rope], dim=-1)
+        o = _inverse_partial_rope(o, positions, rope=self.rope, rope_head_dim=rd)
 
         with spmd.local():
             n_local_heads = o.shape[1]
