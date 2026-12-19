@@ -121,7 +121,8 @@ def _category(node: dict, user_targets: list[str], kernel_names: set[str]) -> st
         return "gemm"
     if (
         any(a in target.lower() for a in _ATTENTION)
-        or any("flex" in k for k in kernel_names)
+        # Compiled flex attention: Triton ("flex") or FA4 ("flash_attn") kernels.
+        or any("flex" in k or "flash_attn" in k for k in kernel_names)
         # Attention Gym's ops: (linear) attention kernels and their short
         # convolutions and gates.
         or target.startswith("attn_gym.")
