@@ -17,6 +17,7 @@ from torch.distributed._functional_collectives import all_reduce, wait_tensor
 from torch.distributed.tensor import DTensor, Replicate
 
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.spmd_types import spmd_mesh_group, spmd_mesh_size
 from torchtitan.models.base.module import Module
@@ -78,6 +79,104 @@ def compressed_gather_indices(
     return gather_TK.masked_fill_(topk_indices_TK < 0, 0)
 
 
+def _overlap_transform(tensor, value=0, first_G=None, *, head_dim):
+    """Append previous-token overlap candidates along the ratio dimension.
+
+    Args:
+        tensor: Grouped tensor of shape ``[G, R, 2 * head_dim]``.
+        value: Fill value for a group with no previous group.
+        first_G: Optional bool mask of groups that start a packed document;
+            they take ``value`` like the sequence's first group.
+
+    Returns:
+        Tensor of shape ``[G, 2 * R, head_dim]``.
+    """
+    d = head_dim
+    prev = torch.cat(
+        [
+            torch.full_like(tensor[:1, :, :d], value),
+            tensor[:-1, :, :d],
+        ],
+        dim=0,
+    )
+    if first_G is not None:
+        prev = prev.masked_fill(first_G[:, None, None], value)
+    curr = tensor[:, :, d:]
+    return torch.cat([prev, curr], dim=1)
+
+
+@kernel_override("deepseek_v4_compressor_pool")
+def _compress_pool(
+    kv: torch.Tensor,
+    score: torch.Tensor,
+    ape: torch.Tensor,
+    positions: torch.Tensor,
+    start_G: torch.Tensor,
+    first_G: torch.Tensor,
+    *,
+    norm: RMSNorm,
+    rope: RoPE,
+    overlap: bool,
+    head_dim: int,
+    rope_head_dim: int,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Pool each compression group into one KV entry, normalize it, and rotate it.
+
+    Kernel contract (L = tokens, R = ``compress_ratio``, G = groups,
+    C = ``2 * head_dim`` with ``overlap`` (``compress_ratio == 4``), else
+    ``head_dim``):
+
+    - Inputs: ``kv`` and ``score`` ``[L, C]`` float32 (the ``wkv`` and
+      ``wgate`` projections); ``ape`` ``[R, C]`` float32; ``positions``
+      int64 ``[L]``; ``start_G`` int ``[G]``, the first token of each group
+      (every group has R tokens in range); ``first_G`` bool ``[G]``, groups
+      that start a packed document; ``norm``, the ``RMSNorm`` over
+      ``head_dim`` (a kernel reads ``norm.weight`` and ``norm.eps``);
+      ``rope``, the ``ComplexRoPE`` whose ``rope.cache`` is the complex64
+      table ``[max_context_length, rope_head_dim / 2]``; ``dtype``, the
+      output dtype (bf16 in mixed-precision training).
+    - Candidates, float32: row ``r`` of group ``g`` is token
+      ``start_G[g] + r``, with score ``score[t] + ape[r]``. Without
+      ``overlap`` the R rows are the candidates. With ``overlap`` there are
+      2R candidates of width ``head_dim``: channels ``[0, head_dim)`` of
+      group ``g - 1``'s rows (kv 0 and score ``-inf`` when ``g == 0`` or
+      ``first_G[g]``), then channels ``[head_dim, 2 * head_dim)`` of group
+      ``g``'s rows.
+    - Output ``[G, head_dim]`` in ``dtype``:
+      ``y[g] = sum_j kv_j * softmax_j(score_j)`` over the candidates, in
+      float32, rounded once to ``dtype``; then ``norm(y)``
+      (``F.rms_norm``: float32 statistics, rounded once to ``dtype``); then
+      in the last ``rope_head_dim`` channels each pair
+      ``(y[2k], y[2k + 1])`` is multiplied, as a complex number, by
+      ``rope.cache[positions[start_G[g]], k]`` in float32 and rounded once to
+      ``dtype``.
+    - Backward: gradients for ``kv``, ``score``, ``ape`` and
+      ``norm.weight`` (a kernel takes ``norm.weight`` as a differentiable
+      input). Each element of ``kv`` and ``score`` feeds at most one
+      candidate, so its gradient is that candidate's (zero for tokens in no
+      group); ``grad_ape[r]`` sums the score gradients over groups in float32.
+    """
+    ratio = ape.size(0)
+    rd = rope_head_dim
+    # Compressed entry j summarizes tokens [j * ratio, (j + 1) * ratio) of its
+    # document and takes the position of its first token, as in the
+    # DeepSeek-V4 reference.
+    token_GR = start_G.unsqueeze(1) + torch.arange(ratio, device=kv.device)
+    kv, score = kv[token_GR], score[token_GR]
+    comp_positions = positions[start_G]
+    score = score + ape
+    if overlap:
+        kv = _overlap_transform(kv, 0, first_G, head_dim=head_dim)
+        score = _overlap_transform(score, float("-inf"), first_G, head_dim=head_dim)
+    kv = (kv * score.softmax(dim=1)).sum(dim=1)
+    kv = norm(kv.to(dtype))
+    kv_nope, kv_rope = torch.split(kv, [head_dim - rd, rd], dim=-1)
+    kv_rope = rope(kv_rope.unsqueeze(1), positions=comp_positions)
+    kv = torch.cat([kv_nope, kv_rope.squeeze(1)], dim=-1)
+    return kv
+
+
 class Compressor(Module):
     """Compress local hidden states into lower-rate KV tokens.
 
@@ -113,31 +212,6 @@ class Compressor(Module):
         self.norm = cfg.norm.build()
         self.ape = nn.Parameter(torch.empty(cfg.compress_ratio, self.wkv.out_features))
 
-    def _overlap_transform(self, tensor, value=0, first_G=None):
-        """Append previous-token overlap candidates along the ratio dimension.
-
-        Args:
-            tensor: Grouped tensor of shape ``[G, R, D]``.
-            value: Fill value for a group with no previous group.
-            first_G: Optional bool mask of groups that start a packed document;
-                they take ``value`` like the sequence's first group.
-
-        Returns:
-            Tensor of shape ``[G, 2 * R, D]``.
-        """
-        d = self.head_dim
-        prev = torch.cat(
-            [
-                torch.full_like(tensor[:1, :, :d], value),
-                tensor[:-1, :, :d],
-            ],
-            dim=0,
-        )
-        if first_G is not None:
-            prev = prev.masked_fill(first_G[:, None, None], value)
-        curr = tensor[:, :, d:]
-        return torch.cat([prev, curr], dim=1)
-
     def forward(
         self,
         x: torch.Tensor,
@@ -171,24 +245,20 @@ class Compressor(Module):
         if seqlen < ratio:
             # Shorter than one group: no document has a compressed entry.
             return x.new_zeros(0, self.head_dim)
-        # Compressed entry j summarizes tokens [j * ratio, (j + 1) * ratio) of its
-        # document and takes the position of its first token, as in the
-        # DeepSeek-V4 reference.
-        start_G = attention_metadata.group_start
-        first_G = attention_metadata.group_first
-        token_GR = start_G.unsqueeze(1) + torch.arange(ratio, device=x.device)
-        kv, score = kv[token_GR], score[token_GR]
-        comp_positions = positions[start_G]
-        score = score + self.ape
-        if self.overlap:
-            kv = self._overlap_transform(kv, 0, first_G)
-            score = self._overlap_transform(score, float("-inf"), first_G)
-        kv = (kv * score.softmax(dim=1)).sum(dim=1)
-        kv = self.norm(kv.to(dtype))
-        kv_nope, kv_rope = torch.split(kv, [self.head_dim - rd, rd], dim=-1)
-        kv_rope = self.rope(kv_rope.unsqueeze(1), positions=comp_positions)
-        kv = torch.cat([kv_nope, kv_rope.squeeze(1)], dim=-1)
-        return kv
+        return _compress_pool(
+            kv,
+            score,
+            self.ape,
+            positions,
+            attention_metadata.group_start,
+            attention_metadata.group_first,
+            norm=self.norm,
+            rope=self.rope,
+            overlap=self.overlap,
+            head_dim=self.head_dim,
+            rope_head_dim=rd,
+            dtype=dtype,
+        )
 
 
 class Indexer(Module):
