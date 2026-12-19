@@ -15,6 +15,7 @@ import torch
 from einops import rearrange
 from torch import nn, Tensor
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.models.base.module import Module, Sequential
@@ -120,7 +121,31 @@ def rope(pos: Tensor, dim: int, theta: int) -> Tensor:
     return out.float()
 
 
+@kernel_override("flux_apply_rope")
 def apply_rope(xq: Tensor, xk: Tensor, freqs_cis: Tensor) -> tuple[Tensor, Tensor]:
+    """Rotate each channel pair of the queries and keys by its 2x2 RoPE matrix.
+
+    Kernel contract:
+
+    - Inputs: ``xq`` and ``xk`` ``[B, L, H, K]`` (bf16 in mixed-precision
+      training; any strides). ``freqs_cis`` ``[B, L, 1, K / 2, 2, 2]`` from
+      ``EmbedND``: one 2x2 matrix ``M = freqs_cis[b, l, 0, p]`` per token and
+      channel pair, float32 as built, bf16 when FSDP casts the block inputs to
+      the parameter dtype (the Flux recipes).
+    - Outputs: contiguous tensors in the shapes and dtypes of ``xq`` and
+      ``xk``. For each head and pair ``(x0, x1) = (x[..., 2p], x[..., 2p + 1])``,
+      with ``x`` and ``M`` promoted to float32::
+
+          out[..., 2p + i] = M[i, 0] * x0 + M[i, 1] * x1    (i = 0, 1)
+
+      Both products are rounded to float32 before the float32 sum (no fused
+      multiply-add); the sum is rounded once to the input dtype.
+    - Backward: the gradients of ``xq`` and ``xk``. With ``g`` the output
+      gradient promoted to float32, ``grad_x[..., 2p + j] = M[0, j] *
+      g[..., 2p] + M[1, j] * g[..., 2p + 1]`` (the transpose), with the same
+      float32 rounding, rounded once to the input dtype. ``freqs_cis`` is
+      built from token positions and gets no gradient.
+    """
     xq_ = xq.float().reshape(*xq.shape[:-1], -1, 1, 2)
     xk_ = xk.float().reshape(*xk.shape[:-1], -1, 1, 2)
     xq_out = freqs_cis[..., 0] * xq_[..., 0] + freqs_cis[..., 1] * xq_[..., 1]
