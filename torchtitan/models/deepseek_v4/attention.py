@@ -11,6 +11,7 @@ import torch
 import torch_remat as remat
 from torch.export import register_dataclass
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
 from torchtitan.models.common.attention import (
@@ -292,6 +293,24 @@ class CompressedSparseAttention(DSV4InnerAttention):
         )
 
 
+@kernel_override("deepseek_v4_q_rms_rescale")
+def _q_rms_rescale(q: torch.Tensor, *, eps: float) -> torch.Tensor:
+    """Rescale each query head to unit RMS: ``q * rsqrt(mean(q * q, -1) + eps)``.
+
+    Kernel contract:
+
+    - Input: ``q`` ``[T, H, D]`` (local heads, ``D`` = head_dim), bf16 in
+      mixed-precision training.
+    - Output: ``[T, H, D]`` in ``q.dtype``. Every op rounds to ``q.dtype``:
+      ``q * q``, its mean over ``D`` (accumulated in float32, rounded once),
+      ``+ eps``, ``rsqrt``, and the final multiply.
+    - Backward: with ``r = rsqrt(mean(q * q, -1) + eps)`` and ``g`` the output
+      gradient, ``grad_q = g * r - q * r**3 * mean(g * q, -1)``. The reference
+      runs autograd's ops, each rounding to ``q.dtype``.
+    """
+    return q * torch.rsqrt(q.square().mean(-1, keepdim=True) + eps)
+
+
 class DeepSeekV4Attention(Attention):
     """DeepSeek V4 attention wrapper around sparse inner attention.
 
@@ -443,7 +462,7 @@ class DeepSeekV4Attention(Attention):
             _assert_spmd_attention_type(q, tp=spmd.S(1))
         # The rescale reads the wq_b projection output with bare ops.
         remat.recompute_needs_tensor(q)
-        q = q * torch.rsqrt(q.square().mean(-1, keepdim=True) + self.norm_eps)
+        q = _q_rms_rescale(q, eps=self.norm_eps)
         q_nope, q_rope = torch.split(q, [self.head_dim - rd, rd], dim=-1)
 
         kv = self.wkv(x)
