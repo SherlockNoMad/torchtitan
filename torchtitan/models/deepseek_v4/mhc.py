@@ -10,7 +10,63 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.models.base.module import Module
+
+
+@kernel_override("deepseek_v4_hc_split_sinkhorn")
+def _hc_split_sinkhorn(
+    mixes: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    *,
+    hc_mult: int,
+    sinkhorn_iters: int,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Split HC mixing logits into pre, post, and Sinkhorn-normalized comb weights.
+
+    Kernel contract (M = hc_mult, C = (2 + M) * M), everything in float32:
+
+    - Inputs: ``mixes`` ``[T, C]``, ``hc_scale`` ``[3]``, ``hc_base`` ``[C]``
+      (the latter two are ``HcPre`` parameters).
+    - Outputs, with ``a, b, c = mixes.split([M, M, M * M], -1)``:
+      ``pre = sigmoid(a * hc_scale[0] + hc_base[:M]) + eps`` ``[T, M]``;
+      ``post = 2 * sigmoid(b * hc_scale[1] + hc_base[M:2M])`` ``[T, M]``;
+      ``comb`` ``[T, M, M]``: ``z = c.view(T, M, M) * hc_scale[2] +
+      hc_base[2M:].view(M, M)``, then ``comb = softmax(z, -1) + eps``, a column
+      normalization ``comb = comb / (comb.sum(-2, keepdim=True) + eps)``, then
+      ``sinkhorn_iters - 1`` rounds of a row normalization (``sum(-1)``)
+      followed by a column normalization (``sum(-2)``), each dividing by the
+      sum plus ``eps``.
+    - Backward: gradients for ``mixes`` ``[T, C]`` and for the parameters
+      ``hc_scale`` ``[3]`` and ``hc_base`` ``[C]``, which sum over all T tokens.
+    """
+    pre, post, comb = mixes.split([hc_mult, hc_mult, hc_mult * hc_mult], dim=-1)
+    comb = comb.unflatten(-1, (hc_mult, hc_mult))
+
+    pre = (
+        torch.sigmoid(
+            pre * hc_scale[0] + hc_base[:hc_mult].view(*([1] * (pre.ndim - 1)), hc_mult)
+        )
+        + eps
+    )
+    post = 2 * torch.sigmoid(
+        post * hc_scale[1]
+        + hc_base[hc_mult : 2 * hc_mult].view(*([1] * (post.ndim - 1)), hc_mult)
+    )
+    comb = comb * hc_scale[2] + hc_base[2 * hc_mult :].view(
+        *([1] * (comb.ndim - 2)), hc_mult, hc_mult
+    )
+
+    # Same as the reference kernel: eps goes after the softmax, not in its denominator.
+    # https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/60d8d70770c6776ff598c94bb586a859a38244f1/inference/kernel.py#L401
+    comb = torch.softmax(comb, dim=-1) + eps
+    comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
+    for _ in range(sinkhorn_iters - 1):
+        comb = comb / (comb.sum(dim=-1, keepdim=True) + eps)
+        comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
+    return pre, post, comb
 
 
 class HcSplitSinkhorn(Module):
@@ -40,33 +96,14 @@ class HcSplitSinkhorn(Module):
             ``pre`` and ``post`` tensors of shape ``[T, hc_mult]`` and
             ``comb`` of shape ``[T, hc_mult, hc_mult]``.
         """
-        hc_mult = self.hc_mult
-        pre, post, comb = mixes.split([hc_mult, hc_mult, hc_mult * hc_mult], dim=-1)
-        comb = comb.unflatten(-1, (hc_mult, hc_mult))
-
-        pre = (
-            torch.sigmoid(
-                pre * hc_scale[0]
-                + hc_base[:hc_mult].view(*([1] * (pre.ndim - 1)), hc_mult)
-            )
-            + self.eps
+        return _hc_split_sinkhorn(
+            mixes,
+            hc_scale,
+            hc_base,
+            hc_mult=self.hc_mult,
+            sinkhorn_iters=self.sinkhorn_iters,
+            eps=self.eps,
         )
-        post = 2 * torch.sigmoid(
-            post * hc_scale[1]
-            + hc_base[hc_mult : 2 * hc_mult].view(*([1] * (post.ndim - 1)), hc_mult)
-        )
-        comb = comb * hc_scale[2] + hc_base[2 * hc_mult :].view(
-            *([1] * (comb.ndim - 2)), hc_mult, hc_mult
-        )
-
-        # Same as the reference kernel: eps goes after the softmax, not in its denominator.
-        # https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/60d8d70770c6776ff598c94bb586a859a38244f1/inference/kernel.py#L401
-        comb = torch.softmax(comb, dim=-1) + self.eps
-        comb = comb / (comb.sum(dim=-2, keepdim=True) + self.eps)
-        for _ in range(self.sinkhorn_iters - 1):
-            comb = comb / (comb.sum(dim=-1, keepdim=True) + self.eps)
-            comb = comb / (comb.sum(dim=-2, keepdim=True) + self.eps)
-        return pre, post, comb
 
 
 class HcPre(Module):
