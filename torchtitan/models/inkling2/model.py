@@ -13,6 +13,7 @@ import torch_remat as remat
 from torch import nn
 
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile, LocalCompileConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.models.base.model import FlopsEstimator
@@ -102,6 +103,27 @@ def _mix_blocks(
         return out_TQD
 
 
+@kernel_override("inkling2_message_combine")
+def _combine_message(
+    x_TD: torch.Tensor,
+    message_TD: torch.Tensor,
+    forget_TD: torch.Tensor,
+    gain_TD: torch.Tensor,
+) -> torch.Tensor:
+    """Mix a previous-pass message into ``x_TD`` with tanh gates.
+
+    The ``inkling2_message_combine`` kernel override point. All inputs are
+    [T, D]; ``forget_TD`` and ``gain_TD`` are the float32 gate projections::
+
+        out = (1 - tanh(forget_TD)) * x_TD.float() + tanh(gain_TD) * message_TD.float()
+
+    tanh, ``1 - t``, both products and the sum are float32, without FMA
+    contraction, and the output is float32. Backward returns the gradients of
+    all four inputs in their dtypes.
+    """
+    return (1 - forget_TD.tanh()) * x_TD.float() + gain_TD.tanh() * message_TD.float()
+
+
 class Inkling2MessageGate(Module):
     """Mix one previous-pass message into a recurrent layer's input."""
 
@@ -130,9 +152,7 @@ class Inkling2MessageGate(Module):
             forget_TD = self.forget_gate_proj(gate_TG)
             gain_TD = self.message_gate_proj(gate_TG)
             remat.recompute_needs_tensor(forget_TD, gain_TD)
-            return (
-                1 - forget_TD.tanh()
-            ) * x_TD.float() + gain_TD.tanh() * message_TD.float()
+            return _combine_message(x_TD, message_TD, forget_TD, gain_TD)
 
 
 class Inkling2Block(TransformerBlock):
