@@ -46,6 +46,14 @@ _GEMMS = {
     "aten._scaled_mm_v2",
     "aten._scaled_grouped_mm",
     "aten._scaled_grouped_mm_v2",
+    # In-place accumulating variants (e.g. MXFP8 weight-gradient accumulation).
+    "aten.addmm_",
+    "aten.baddbmm_",
+    "aten._scaled_addmm",
+    "aten._scaled_addmm_",
+    # Compute-bound like a GEMM: a glue kernel cannot absorb a convolution.
+    "aten.convolution",
+    "aten.convolution_backward",
 }
 _ATTENTION = (
     "flex_attention",
