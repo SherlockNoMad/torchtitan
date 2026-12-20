@@ -569,13 +569,29 @@ class QuantileBalancer(Module):
             )
 
 
+@kernel_override("microbatch_load_balance_local_stats")
 @local_compile("moe_aux_loss", is_batch_invariant=False, is_bitwise=False)
 def _microbatch_load_balance_local_stats(
     scores_TE: torch.Tensor,
     routing_map_TE: torch.Tensor,
     padding_mask_T: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute local counts and score sums without a compiled ``[T, E]`` temporary."""
+    """Compute local counts and score sums without a compiled ``[T, E]`` temporary.
+
+    Kernel contract:
+
+    - Inputs: ``scores_TE`` ``[T, E]`` float32, the non-negative router
+      scores; ``routing_map_TE`` ``[T, E]`` bool, the routing map with padding
+      already masked out; ``padding_mask_T`` ``[T]`` bool, True for padding
+      tokens, or None.
+    - Outputs: ``(counts_E, prob_sums_E)``, ``[E]`` each in the scores'
+      dtype. ``counts_E = sum_t routing_map_TE``; ``prob_sums_E = sum_t
+      s_TE / max(sum_e |s_TE|, 1e-12)`` (``F.normalize(p=1)``) over the tokens
+      that aren't padding. Both are local sums over this rank's tokens; the
+      caller all-reduces them.
+    - Backward: ``counts_E`` takes no gradient; ``prob_sums_E`` sends
+      ``scores_TE`` the gradient of the L1 normalization, zero on padding rows.
+    """
     counts_E = routing_map_TE.to(scores_TE.dtype).sum(dim=0)
     probs_TE = F.normalize(scores_TE, p=1, dim=-1)
     if padding_mask_T is not None:
