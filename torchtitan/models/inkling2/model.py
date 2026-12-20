@@ -87,6 +87,7 @@ class Inkling2LMHead(Linear):
 # Guards specialize on len(blocks), the partial's dtype, the query's rank and
 # grad mode: Small's schedule compiles 26 graphs for training and 24 more for
 # no-grad evaluation (default limit 8).
+@kernel_override("inkling2_block_mix")
 @local_compile(
     "inkling2_block_mix",
     is_batch_invariant=True,
@@ -103,6 +104,23 @@ def _mix_blocks(
     """Mix block snapshots and the current partial block at each token.
 
     blocks are normalized FP32 [T, D] snapshots; partial_TD is normalized here.
+
+    Kernel contract:
+
+    - Inputs: ``query`` the float32 learned queries, ``[Q, D]`` or ``[D]`` for
+      Q = 1 (Q = 1 for the MLP and final mixes and sliding-window attention,
+      3 for full attention, 4 for the recurrent messages); ``partial_TD``
+      ``[T, D]``, the current partial block, not normalized (bf16 or
+      float32); ``blocks`` the B block snapshots, each float32 ``[T, D]``
+      and already RMS-normalized.
+    - Output: float32 ``[T, Q, D]``. With autocast off and everything in
+      float32, the states are ``[*blocks, normalize(partial_TD)]``
+      (``x * rsqrt(mean(x * x, -1) + eps)``); each query's scores are the dot
+      products ``sum_D(state * query)``, scaled by ``D ** -0.5`` and
+      softmaxed over the B + 1 states; the output is the probability-weighted
+      sum of the states, added in state order.
+    - Backward: the gradients of ``query``, ``partial_TD`` and every snapshot,
+      in their dtypes.
     """
     with torch.autocast(partial_TD.device.type, enabled=False):
         query_QD = query.reshape(-1, partial_TD.size(-1))
