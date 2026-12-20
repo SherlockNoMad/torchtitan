@@ -21,6 +21,7 @@ from torch.nn.attention.flex_attention import (
 )
 from torch.utils.checkpoint import checkpoint
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import compile
 from torchtitan.models.common.attention import (
     Attention,
@@ -43,13 +44,10 @@ _LOG_SCALING_ALPHA = 0.1
 _RMS_NORM_EPS = 1e-6
 
 
-@spmd.local_map(in_types=(_LOCAL_TOKENS, None, _LOCAL_TOKENS), out_types=_LOCAL_TOKENS)
-def _causal_windows(
+def _local_causal_windows(
     x_TD: torch.Tensor, kernel_size: int, positions_T: torch.Tensor
 ) -> torch.Tensor:
     """Gather each document's causal window, oldest tap first, with zero left padding."""
-    # A saved projection must be available to the bare ops that form its taps.
-    remat.recompute_needs_tensor(x_TD)
     windows_TDK = F.pad(x_TD.float(), (0, 0, kernel_size - 1, 0)).unfold(
         0, kernel_size, 1
     )
@@ -57,14 +55,60 @@ def _causal_windows(
     return windows_TDK.masked_fill(lags_K > positions_T[:, None, None], 0)
 
 
+@spmd.local_map(in_types=(_LOCAL_TOKENS, None, _LOCAL_TOKENS), out_types=_LOCAL_TOKENS)
+def _causal_windows(
+    x_TD: torch.Tensor, kernel_size: int, positions_T: torch.Tensor
+) -> torch.Tensor:
+    # A saved projection must be available to the bare ops that form its taps.
+    remat.recompute_needs_tensor(x_TD)
+    return _local_causal_windows(x_TD, kernel_size, positions_T)
+
+
+@kernel_override("inkling2_short_convolution")
+def _local_short_convolution(
+    x_TD: torch.Tensor, weight_DCK: torch.Tensor, positions_T: torch.Tensor
+) -> torch.Tensor:
+    """Residual depthwise causal convolution of one rank's packed documents.
+
+    The ``inkling2_short_convolution`` kernel override point.
+    ``short_convolution`` calls it inside its ``spmd.local_map`` region, after
+    the remat annotation, so a kernel receives plain local tensors:
+
+    - ``x_TD``: [T, D] packed tokens of this rank; its dtype is the output's.
+    - ``weight_DCK``: [D, 1, K] depthwise taps, oldest first, replicated.
+    - ``positions_T``: [T] integer position of each token in its document.
+
+    With ``xf = x_TD.float()`` and ``wf = weight_DCK[:, 0].float()``::
+
+        win[t, d, k] = xf[t - K + 1 + k, d], or 0 where K - 1 - k > positions_T[t]
+                       (a tap before the token's document) or t - K + 1 + k < 0
+        out[t, d] = (sum_k win[t, d, k] * wf[d, k] + xf[t, d]) / sqrt(K + 1)
+
+    rounded once to ``x_TD.dtype``. Products, sum, residual add and scale are
+    float32, without FMA contraction. Eager CUDA sums the K = 4 products as
+    ``(p0 + p2) + (p1 + p3)`` and multiplies by the float32 reciprocal
+    ``1 / float32(sqrt(K + 1))`` instead of dividing; eager CPU sums left to
+    right and divides. Backward returns the gradients of ``x_TD`` and
+    ``weight_DCK`` in their dtypes; eager rounds the residual and the tap
+    contributions to the ``x_TD`` gradient to its dtype separately, then adds
+    them.
+    """
+    kernel_size = weight_DCK.size(-1)
+    windows_TDK = _local_causal_windows(x_TD, kernel_size, positions_T)
+    conv_TD = (windows_TDK * weight_DCK[:, 0, :].float()).sum(-1)
+    return ((conv_TD + x_TD.float()) / math.sqrt(kernel_size + 1)).to(x_TD.dtype)
+
+
+@spmd.local_map(
+    in_types=(_LOCAL_TOKENS, {"dp": spmd.R}, _LOCAL_TOKENS), out_types=_LOCAL_TOKENS
+)
 def short_convolution(
     x_TD: torch.Tensor, weight_DCK: torch.Tensor, positions_T: torch.Tensor
 ) -> torch.Tensor:
     """Apply residual depthwise causal convolution to packed, zero-based documents."""
-    kernel_size = weight_DCK.size(-1)
-    windows_TDK = _causal_windows(x_TD, kernel_size, positions_T)
-    conv_TD = (windows_TDK * weight_DCK[:, 0, :].float()).sum(-1)
-    return ((conv_TD + x_TD.float()) / math.sqrt(kernel_size + 1)).to(x_TD.dtype)
+    # A saved input must be available to the bare ops (or kernel) that read it.
+    remat.recompute_needs_tensor(x_TD)
+    return _local_short_convolution(x_TD, weight_DCK, positions_T)
 
 
 def _dynamic_convolution(
