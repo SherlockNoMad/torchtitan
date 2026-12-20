@@ -94,9 +94,19 @@ class GatedResidual(Module):
         return F.silu(down_TR / num_streams)
 
     @staticmethod
+    @kernel_override("gated_residual_write_gates")
     @local_compile("gated_residual", is_batch_invariant=True, is_bitwise=False)
     def write_gates(inject_TS: torch.Tensor, num_streams: int) -> torch.Tensor:
-        """Per-stream write gates in (0, 2)."""
+        """Per-stream write gates in (0, 2).
+
+        Kernel contract (S = num_streams):
+
+        - Inputs: ``inject_TS`` ``[T, S]``, the ``block_inject_weight``
+          output, bf16 in mixed-precision training; ``num_streams`` S.
+        - Output: ``2 * sigmoid(inject_TS / num_streams)`` ``[T, S]`` in
+          ``inject_TS.dtype``, each op rounded to it.
+        - Backward: the gradient of ``inject_TS`` in its dtype.
+        """
         return 2 * (inject_TS / num_streams).sigmoid()
 
     @staticmethod
