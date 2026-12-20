@@ -13,6 +13,7 @@ import torch_remat as remat
 from torch import nn
 
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile, LocalCompileConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.models.base.model import FlopsEstimator
@@ -38,6 +39,24 @@ def _normalize(x: torch.Tensor, eps: float) -> torch.Tensor:
     return x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + eps)
 
 
+@kernel_override("inkling2_rms_norm")
+def _rms_norm(x_TD: torch.Tensor, weight_D: torch.Tensor, eps: float) -> torch.Tensor:
+    """RMS-normalize ``x_TD`` over D in float32 and scale by ``weight_D``.
+
+    The ``inkling2_rms_norm`` kernel override point. ``x_TD`` is [T, D], float32
+    (block-mix outputs) or bf16 (embeddings); ``weight_D`` is [D]. With
+    ``xf = x_TD.float()``::
+
+        out = weight_D * (xf * rsqrt(mean(xf * xf) + eps))
+
+    rounded once to ``x_TD.dtype``. The square, mean, add, rsqrt and both
+    products are float32 (``weight_D`` is promoted); eager CUDA computes the
+    mean as the sum times ``float32(1 / D)``. Backward returns the gradients of
+    ``x_TD`` and ``weight_D`` in their dtypes.
+    """
+    return (weight_D * _normalize(x_TD, eps)).to(x_TD.dtype)
+
+
 class Inkling2RMSNorm(RMSNorm):
     """Accept FP32 block-mix inputs with BF16 weights, as HF does."""
 
@@ -47,7 +66,7 @@ class Inkling2RMSNorm(RMSNorm):
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         assert self.eps is not None
-        return (self.weight * _normalize(input, self.eps)).to(input.dtype)
+        return _rms_norm(input, self.weight, self.eps)
 
 
 class Inkling2LMHead(Linear):
