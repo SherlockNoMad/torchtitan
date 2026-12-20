@@ -111,18 +111,47 @@ def short_convolution(
     return _local_short_convolution(x_TD, weight_DCK, positions_T)
 
 
-def _dynamic_convolution(
+@kernel_override("inkling2_dynamic_convolution")
+def _local_dynamic_convolution(
     x_TD: torch.Tensor,
     static_KD: torch.Tensor,
     taps_TJK: torch.Tensor,
     positions_T: torch.Tensor,
 ) -> torch.Tensor:
-    """Combine per-channel static taps with per-token, per-KV-head taps."""
-    remat.recompute_needs_tensor(taps_TJK)
+    """Residual causal convolution with static plus per-token taps, on one rank.
+
+    The ``inkling2_dynamic_convolution`` kernel override point (full-attention
+    keys and values). ``_dynamic_convolution`` calls it inside its
+    ``spmd.local_map`` region, after the remat annotation, so a kernel
+    receives plain local tensors:
+
+    - ``x_TD``: [T, D] packed tokens of this rank, D = J * N; its dtype is the
+      output's.
+    - ``static_KD``: [K, D] per-channel taps, replicated.
+    - ``taps_TJK``: [T, J, K] per-token, per-KV-head taps.
+    - ``positions_T``: [T] integer position of each token in its document.
+
+    Taps are in lag order (l = 0 is the current token). With
+    ``xf = x_TD.float()``::
+
+        w[t, d, l] = static_KD[l, d].float() + taps_TJK[t, d // N, l].float()
+        win[t, d, l] = xf[t - l, d], or 0 where l > positions_T[t] (a tap
+                       before the token's document) or t - l < 0
+        out[t, d] = (sum_l win[t, d, l] * w[t, d, l] + xf[t, d]) / sqrt(2 * K + 1)
+
+    rounded once to ``x_TD.dtype``. The tap sums, products, sum, residual add
+    and scale are float32, without FMA contraction. Eager CUDA sums the K = 4
+    products as ``(p0 + p2) + (p1 + p3)`` (by lag) and multiplies by the
+    float32 reciprocal ``1 / float32(sqrt(2 * K + 1))`` instead of dividing;
+    eager CPU sums left to right and divides. Backward returns the gradients of
+    ``x_TD``, ``static_KD`` and ``taps_TJK`` in their dtypes; eager rounds the
+    residual and the tap contributions to the ``x_TD`` gradient to its dtype
+    separately, then adds them.
+    """
     _, num_heads, kernel_size = taps_TJK.shape
     # Dynamic taps use lag order (current token first), unlike conv1d weights.
     windows_TJNK = (
-        _causal_windows(x_TD, kernel_size, positions_T)
+        _local_causal_windows(x_TD, kernel_size, positions_T)
         .flip(-1)
         .unflatten(1, (num_heads, -1))
     )
@@ -131,6 +160,23 @@ def _dynamic_convolution(
     ) + taps_TJK.float().unsqueeze(2)
     conv_TD = (windows_TJNK * weights_TJNK).sum(-1).flatten(1)
     return ((conv_TD + x_TD.float()) / math.sqrt(2 * kernel_size + 1)).to(x_TD.dtype)
+
+
+@spmd.local_map(
+    in_types=(_LOCAL_TOKENS, {"dp": spmd.R}, _LOCAL_TOKENS, _LOCAL_TOKENS),
+    out_types=_LOCAL_TOKENS,
+)
+def _dynamic_convolution(
+    x_TD: torch.Tensor,
+    static_KD: torch.Tensor,
+    taps_TJK: torch.Tensor,
+    positions_T: torch.Tensor,
+) -> torch.Tensor:
+    """Combine per-channel static taps with per-token, per-KV-head taps."""
+    # Saved projections must be available to the bare ops (or kernel) that read
+    # them.
+    remat.recompute_needs_tensor(taps_TJK, x_TD)
+    return _local_dynamic_convolution(x_TD, static_KD, taps_TJK, positions_T)
 
 
 @kernel_override("inkling2_l2_clip")
