@@ -6,7 +6,8 @@
 
 # imported from black-forest-labs/FLUX
 # Shape suffixes: B = batch, L = per-sample sequence, T = packed tokens,
-# D = feature dimension, H = heads, K = query/key head dimension, V = value dimension.
+# D = feature dimension, H = heads, K = query/key head dimension, V = value dimension,
+# F = MLP hidden dimension.
 import math
 from dataclasses import dataclass, field
 
@@ -434,6 +435,28 @@ class DoubleStreamBlock(Module):
         return img, txt
 
 
+@kernel_override("flux_cat_attn_gelu")
+def _cat_attn_and_gelu(attn_BLD: Tensor, mlp_BLF: Tensor) -> Tensor:
+    """Concatenate the attention output with the tanh-GELU of the MLP input.
+
+    Kernel contract:
+
+    - Inputs: ``attn_BLD`` ``[B, L, D]`` and ``mlp_BLF`` ``[B, L, F]``, bf16 in
+      mixed-precision training (``mlp_BLF`` is a strided view of ``linear1``'s
+      output).
+    - Output: a contiguous ``[B, L, D + F]`` tensor in the input dtype:
+      ``out[..., :D] = attn_BLD`` and ``out[..., D:] = gelu(mlp_BLF)`` with the
+      tanh approximation ``0.5 * x * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 *
+      x^3)))``, computed in float32 (as ``torch.nn.functional.gelu(...,
+      approximate="tanh")``) and rounded once to the input dtype.
+    - Backward: ``grad_attn = grad_out[..., :D]``; ``grad_mlp`` is the GELU
+      derivative at ``mlp_BLF`` times ``grad_out[..., D:]``, computed in float32
+      (as ``aten.gelu_backward(..., approximate="tanh")``) and rounded once to
+      the input dtype.
+    """
+    return torch.cat((attn_BLD, nn.functional.gelu(mlp_BLF, approximate="tanh")), dim=2)
+
+
 class SingleStreamBlock(Module):
     """
     A DiT block with parallel linear layers as described in
@@ -476,7 +499,6 @@ class SingleStreamBlock(Module):
             eps=1e-6,
         ).build()
 
-        self.mlp_act = GELU.Config(approximate="tanh").build()
         self.modulation = config.modulation.build()
         self.inner_attention = config.inner_attention.build()
 
@@ -505,7 +527,7 @@ class SingleStreamBlock(Module):
         attn = rearrange(attn, "B L H D -> B L (H D)")
 
         # compute activation in mlp stream, cat again and run second linear layer
-        output = self.linear2(torch.cat((attn, self.mlp_act(mlp)), 2))
+        output = self.linear2(_cat_attn_and_gelu(attn, mlp))
         return x + mod.gate * output
 
 
