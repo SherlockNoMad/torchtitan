@@ -358,6 +358,25 @@ def _adaln_modulate(x_BLD: Tensor, *, scale_B1D: Tensor, shift_B1D: Tensor) -> T
     return (1 + scale_B1D) * norm_BLD + shift_B1D
 
 
+@kernel_override("flux_gated_residual")
+def _gated_residual(x_BLD: Tensor, y_BLD: Tensor, *, gate_B1D: Tensor) -> Tensor:
+    """Add a branch output to the residual stream, scaled by its adaLN gate.
+
+    Kernel contract:
+
+    - Inputs: ``x_BLD`` (the residual stream) and ``y_BLD`` (the branch
+      output) ``[B, L, D]``, ``gate_B1D`` ``[B, 1, D]`` (a strided view of a
+      modulation output), all in one dtype: bf16 in mixed-precision training.
+    - Output: a contiguous ``[B, L, D]`` tensor ``x + gate * y`` in that dtype,
+      the product rounded to it before the sum, the sum rounded once.
+    - Backward: the gradients of all three inputs. With ``g`` the output
+      gradient: ``grad_x = g``; ``grad_y = gate * g``, rounded to the input
+      dtype; ``grad_gate = sum_L(g * y)``, the product rounded to the input
+      dtype, the sum accumulated in float32 and rounded once.
+    """
+    return x_BLD + gate_B1D * y_BLD
+
+
 class Modulation(Module):
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
@@ -482,15 +501,23 @@ class DoubleStreamBlock(Module):
         txt_attn, img_attn = local_split_text_image(attn, txt.shape[1])
 
         # calculate the img blocks
-        img = img + img_mod1.gate * self.img_attn.proj(img_attn)
-        img = img + img_mod2.gate * self.img_mlp(
-            _adaln_modulate(img, scale_B1D=img_mod2.scale, shift_B1D=img_mod2.shift)
+        img = _gated_residual(img, self.img_attn.proj(img_attn), gate_B1D=img_mod1.gate)
+        img = _gated_residual(
+            img,
+            self.img_mlp(
+                _adaln_modulate(img, scale_B1D=img_mod2.scale, shift_B1D=img_mod2.shift)
+            ),
+            gate_B1D=img_mod2.gate,
         )
 
         # calculate the txt blocks
-        txt = txt + txt_mod1.gate * self.txt_attn.proj(txt_attn)
-        txt = txt + txt_mod2.gate * self.txt_mlp(
-            _adaln_modulate(txt, scale_B1D=txt_mod2.scale, shift_B1D=txt_mod2.shift)
+        txt = _gated_residual(txt, self.txt_attn.proj(txt_attn), gate_B1D=txt_mod1.gate)
+        txt = _gated_residual(
+            txt,
+            self.txt_mlp(
+                _adaln_modulate(txt, scale_B1D=txt_mod2.scale, shift_B1D=txt_mod2.shift)
+            ),
+            gate_B1D=txt_mod2.gate,
         )
         return img, txt
 
@@ -582,7 +609,7 @@ class SingleStreamBlock(Module):
 
         # compute activation in mlp stream, cat again and run second linear layer
         output = self.linear2(_cat_attn_and_gelu(attn, mlp))
-        return x + mod.gate * output
+        return _gated_residual(x, output, gate_B1D=mod.gate)
 
 
 class LastLayer(Module):
