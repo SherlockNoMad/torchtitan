@@ -130,6 +130,26 @@ def _hc_pre_mixes(
     return F.linear(x, hc_fn) * rsqrt
 
 
+@kernel_override("deepseek_v4_hc_pre_reduce")
+def _hc_pre_reduce(
+    x: torch.Tensor, pre: torch.Tensor, *, out_dtype: torch.dtype
+) -> torch.Tensor:
+    """Weighted sum of the HC branches: ``y[t] = sum_m pre[t, m] * x[t, m]``.
+
+    Kernel contract (M = hc_mult):
+
+    - Inputs: ``x`` ``[T, M, D]``, the HC branches cast to float32 by the
+      caller; ``pre`` ``[T, M]`` float32 (from ``HcSplitSinkhorn``).
+    - Output: ``y`` ``[T, D]`` in ``out_dtype`` (the stream dtype, bf16 in
+      mixed-precision training). Products and the sum over ``m`` are float32;
+      the result is rounded once to ``out_dtype``.
+    - Backward: with ``g`` the output gradient promoted to float32,
+      ``grad_x[t, m] = pre[t, m] * g[t]`` ``[T, M, D]`` and
+      ``grad_pre[t, m] = sum_d g[t, d] * x[t, m, d]`` ``[T, M]``, in float32.
+    """
+    return torch.sum(pre.unsqueeze(-1) * x, dim=-2).to(out_dtype)
+
+
 class HcPre(Module):
     """Reduce HC branches before attention or FFN computation."""
 
@@ -175,8 +195,7 @@ class HcPre(Module):
         pre, post, comb = self.sinkhorn(
             mixes.float(), self.hc_scale.float(), self.hc_base.float()
         )
-        y = torch.sum(pre.unsqueeze(-1) * x.view(shape), dim=-2)
-        return y.to(dtype), post, comb
+        return _hc_pre_reduce(x.view(shape), pre, out_dtype=dtype), post, comb
 
 
 @kernel_override("deepseek_v4_hc_post")
