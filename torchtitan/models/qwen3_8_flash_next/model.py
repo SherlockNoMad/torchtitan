@@ -174,11 +174,28 @@ class Qwen38FlashNextBlock(TransformerBlock):
         self.ple = config.ple.build() if config.ple is not None else None
 
     @staticmethod
+    @kernel_override("gated_residual_add_residuals")
     @local_compile("gated_residual", is_batch_invariant=True, is_bitwise=False)
     def add_residuals(
         update_TD: torch.Tensor, residual_TC: torch.Tensor, write_TS: torch.Tensor
     ) -> torch.Tensor:
-        """Write the update to every stream, scaled by its write gate."""
+        """Write the update to every stream, scaled by its write gate.
+
+        Kernel contract (S = residual streams, C = S * D):
+
+        - Inputs: ``update_TD`` ``[T, D]`` (the attention or MoE output),
+          ``residual_TC`` ``[T, C]`` (the streams side by side) and
+          ``write_TS`` ``[T, S]`` (``GatedResidual.write_gates``), in one
+          dtype, bf16 in mixed-precision training.
+        - Output: ``residual_TSD + write_TS * update_TD`` flattened to
+          ``[T, C]`` in the input dtype, the product rounded to it before the
+          sum.
+        - Backward: the gradients of all three inputs in their dtype. With
+          ``g`` the output gradient: ``grad_residual = g``,
+          ``grad_update = sum_S(g * write)`` and ``grad_write =
+          sum_D(g * update)``, each product rounded to the dtype and each sum
+          accumulated in float32 and rounded once.
+        """
         update_TSD = update_TD.unsqueeze(-2) * write_TS.unsqueeze(-1)
         return residual_TC + update_TSD.flatten(-2)
 
