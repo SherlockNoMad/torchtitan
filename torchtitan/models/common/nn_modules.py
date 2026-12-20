@@ -20,7 +20,9 @@ from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.models.base.module import Module
 
 
@@ -115,6 +117,31 @@ class Identity(nn.Identity, Module):
         super().__init__()
 
 
+@kernel_override("layer_norm")
+def _layer_norm(
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    *,
+    normalized_shape: tuple[int, ...],
+    eps: float,
+) -> torch.Tensor:
+    """``F.layer_norm``: the contract of a ``layer_norm`` kernel override.
+
+    Every ``LayerNorm`` module calls it. ``x`` is ``[..., D]`` with
+    ``normalized_shape == (D,)``; ``weight`` and ``bias`` are ``[D]`` in the
+    parameter dtype (bf16 under mixed precision), or both None without
+    ``elementwise_affine``. Per row, in float32: ``mean`` and the biased
+    ``var`` over D (eager CUDA: Welford), ``rstd = rsqrt(var + eps)``, and
+    ``out = weight * (rstd * (x - mean)) + bias``, rounded once to
+    ``x.dtype``. Backward returns the gradients of ``x``, ``weight`` and
+    ``bias`` in their dtypes; those of ``weight`` and ``bias`` sum
+    ``grad_out * rstd * (x - mean)`` and ``grad_out`` over all rows in float32
+    and round once.
+    """
+    return F.layer_norm(x, normalized_shape, weight, bias, eps)
+
+
 class LayerNorm(nn.LayerNorm, Module):
     """Configurable nn.LayerNorm."""
 
@@ -129,6 +156,15 @@ class LayerNorm(nn.LayerNorm, Module):
             config.normalized_shape,
             eps=config.eps,
             elementwise_affine=config.elementwise_affine,
+        )
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        return _layer_norm(
+            input,
+            self.weight,
+            self.bias,
+            normalized_shape=self.normalized_shape,
+            eps=self.eps,
         )
 
 
