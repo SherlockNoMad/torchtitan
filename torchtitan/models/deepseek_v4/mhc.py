@@ -106,6 +106,30 @@ class HcSplitSinkhorn(Module):
         )
 
 
+@kernel_override("deepseek_v4_hc_pre_mixes")
+def _hc_pre_mixes(
+    x: torch.Tensor, hc_fn: torch.Tensor, *, norm_eps: float
+) -> torch.Tensor:
+    """HC mixing logits: the projection of the RMS-normalized flattened branches.
+
+    ``mixes = (x @ hc_fn.T) * rsqrt(mean(x * x, -1) + norm_eps)``
+
+    Kernel contract (M = hc_mult, F = M * D, C = (2 + M) * M), everything in
+    float32:
+
+    - Inputs: ``x`` ``[T, F]``, the HC branches flattened and cast to float32
+      by the caller; ``hc_fn`` ``[C, F]``, an ``HcPre`` parameter.
+    - Output: ``mixes`` ``[T, C]``. The RMS scale multiplies the GEMM output
+      (it is not applied to ``x`` first).
+    - Backward: with ``r = rsqrt(mean(x * x, -1) + norm_eps)`` ``[T, 1]``,
+      ``L = x @ hc_fn.T`` and ``g`` the output gradient:
+      ``grad_x = (g * r) @ hc_fn - x * r**3 * sum(g * L, -1) / F`` ``[T, F]``
+      and ``grad_hc_fn = (g * r).T @ x`` ``[C, F]``.
+    """
+    rsqrt = torch.rsqrt(x.square().mean(-1, keepdim=True) + norm_eps)
+    return F.linear(x, hc_fn) * rsqrt
+
+
 class HcPre(Module):
     """Reduce HC branches before attention or FFN computation."""
 
@@ -147,8 +171,7 @@ class HcPre(Module):
         """
         shape, dtype = x.size(), x.dtype
         x = x.flatten(-2).float()
-        rsqrt = torch.rsqrt(x.square().mean(-1, keepdim=True) + self.norm_eps)
-        mixes = F.linear(x, self.hc_fn.float()) * rsqrt
+        mixes = _hc_pre_mixes(x, self.hc_fn.float(), norm_eps=self.norm_eps)
         pre, post, comb = self.sinkhorn(
             mixes.float(), self.hc_scale.float(), self.hc_base.float()
         )
