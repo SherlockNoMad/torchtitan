@@ -544,8 +544,24 @@ class QSAIndexerLoss(AuxLoss):
         pass
 
     @staticmethod
+    @kernel_override("qsa_block_kl")
     @local_compile("indexer_loss", is_batch_invariant=False, is_bitwise=False)
     def block_kl(scores_QB: torch.Tensor, teacher_QB: torch.Tensor) -> torch.Tensor:
+        """KL(teacher || indexer) over the selected blocks, summed over tokens.
+
+        Kernel contract (Q = tokens, B = selected blocks per token):
+
+        - Inputs: ``scores_QB`` float32 ``[Q, B]``, the indexer's
+          selected-block scores, -inf in unused slots; ``teacher_QB`` float32
+          ``[Q, B]``, the block-pooled attention target, no gradient.
+        - Output: a float32 scalar. With ``valid = scores_QB != -inf``:
+          ``log_q = log_softmax(scores_QB)`` with unused slots at the float32
+          minimum, ``t = teacher_QB * valid`` divided by its row sum clamped
+          at 1e-30, and ``sum(xlogy(t, t) - t * log_q)``. A NaN score
+          propagates.
+        - Backward: the gradient of ``scores_QB`` only; ``teacher_QB`` is
+          detached.
+        """
         # -inf marks unused slots; a NaN score propagates instead of dropping out.
         valid_QB = scores_QB != -torch.inf
         log_probs_QB = F.log_softmax(
