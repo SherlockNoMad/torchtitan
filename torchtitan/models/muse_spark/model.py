@@ -16,6 +16,7 @@ import torch_remat as remat
 from torch import nn
 
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile, LocalCompileConfig
 from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
 from torchtitan.distributed.spmd_types import (
@@ -403,6 +404,40 @@ class MuseSparkEmbeddingWithNorm(Module):
         return output_TD * self.multiplier
 
 
+# TODO(ruisizhang123): the compiled bwd still computes
+# dz * temp * (1 - tanh^2) * (1/temp) * mult (4 fp32 roundings). A custom
+# autograd.Function bwd (recompute tanh from the saved fp32 logits) can cancel
+# temp * (1/temp) into dz * mult * (1 - tanh^2) (2 roundings).
+@kernel_override("muse_spark_logit_postprocess")
+@local_compile(
+    "muse_spark_logit_postprocess", is_batch_invariant=True, is_bitwise=False
+)
+def _postprocess_logits(
+    logits_TV: torch.Tensor,
+    *,
+    output_multiplier: float,
+    output_soft_cap_temp: float | None,
+) -> torch.Tensor:
+    """Apply Muse Spark Open's output scaling and smooth logit cap.
+
+    ``temp * tanh(logits_TV * output_multiplier / temp)``, or
+    ``logits_TV * output_multiplier`` when ``output_soft_cap_temp`` is None.
+
+    Kernel contract (T = tokens, V = vocab, a TP shard of it under loss
+    parallelism):
+
+    - Input: ``logits_TV`` ``[T, V]``, the LM head's output (float32: a
+      ``HiMidLoLinear``).
+    - Output: ``[T, V]`` in the logits' dtype. The multiply, divide, tanh and
+      product with ``temp`` run in that dtype, in that order.
+    - Backward: the gradient of ``logits_TV`` in its dtype.
+    """
+    scaled_logits_TV = logits_TV * output_multiplier
+    if output_soft_cap_temp is None:
+        return scaled_logits_TV
+    return output_soft_cap_temp * torch.tanh(scaled_logits_TV / output_soft_cap_temp)
+
+
 class MuseSparkLMHead(HiMidLoLinear):
     @dataclass(kw_only=True, slots=True)
     class Config(HiMidLoLinear.Config):
@@ -414,20 +449,12 @@ class MuseSparkLMHead(HiMidLoLinear):
         self.output_multiplier = config.output_multiplier
         self.output_soft_cap_temp = config.output_soft_cap_temp
 
-    # TODO(ruisizhang123): the compiled bwd still computes
-    # dz * temp * (1 - tanh^2) * (1/temp) * mult (4 fp32 roundings). A custom
-    # autograd.Function bwd (recompute tanh from the saved fp32 logits) can cancel
-    # temp * (1/temp) into dz * mult * (1 - tanh^2) (2 roundings).
-    @local_compile(
-        "muse_spark_logit_postprocess", is_batch_invariant=True, is_bitwise=False
-    )
     def postprocess_logits(self, logits_TV: torch.Tensor) -> torch.Tensor:
         """Apply Muse Spark Open's output scaling and smooth logit cap."""
-        scaled_logits_TV = logits_TV * self.output_multiplier
-        if self.output_soft_cap_temp is None:
-            return scaled_logits_TV
-        return self.output_soft_cap_temp * torch.tanh(
-            scaled_logits_TV / self.output_soft_cap_temp
+        return _postprocess_logits(
+            logits_TV,
+            output_multiplier=self.output_multiplier,
+            output_soft_cap_temp=self.output_soft_cap_temp,
         )
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
