@@ -311,6 +311,44 @@ def _q_rms_rescale(q: torch.Tensor, *, eps: float) -> torch.Tensor:
     return q * torch.rsqrt(q.square().mean(-1, keepdim=True) + eps)
 
 
+@kernel_override("deepseek_v4_partial_rope")
+def _partial_rope(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    positions: torch.Tensor | None,
+    *,
+    rope: RoPE,
+    rope_head_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rotate the last ``rope_head_dim`` channels of the queries and the KV latent.
+
+    Kernel contract (D = head_dim, R = rope_head_dim):
+
+    - Inputs: ``q`` ``[T, H, D]`` (local heads) and ``kv`` ``[T, D]`` (the
+      single-head KV latent), bf16 in mixed-precision training; ``positions``
+      int64 ``[T]``, or ``None`` for ``0 .. T-1``; ``rope``, the layer's
+      RoPE module. Every flavor uses ``ComplexRoPE``, whose ``rope.cache`` is
+      the complex64 table ``[max_context_length, R / 2]`` of
+      ``exp(i * position * inv_freq)``.
+    - Outputs: contiguous ``q`` ``[T, H, D]`` and ``kv`` ``[T, D]`` in the
+      input dtypes. Channels ``[0, D - R)`` are copied. In channels
+      ``[D - R, D)`` each pair ``(x[2k], x[2k + 1])`` is multiplied, as the
+      complex number ``x[2k] + i * x[2k + 1]``, by ``rope.cache[positions[t], k]``
+      in float32 and rounded once to the input dtype; ``kv`` uses the same
+      per-token rotation as every head of ``q``.
+    - Backward: gradients for ``q`` and ``kv``. Copied channels pass the
+      output gradient through; rotated channels rotate it by the conjugate
+      (opposite angle) in float32 and round once to the input dtype.
+    """
+    nope_head_dim = q.size(-1) - rope_head_dim
+    q_nope, q_rope = torch.split(q, [nope_head_dim, rope_head_dim], dim=-1)
+    kv_nope, kv_rope = torch.split(kv, [nope_head_dim, rope_head_dim], dim=-1)
+    q_rope, kv_rope = rope(q_rope, kv_rope.unsqueeze(1), positions)
+    q = torch.cat([q_nope, q_rope], dim=-1)
+    kv = torch.cat([kv_nope, kv_rope.squeeze(1)], dim=-1)
+    return q, kv
+
+
 class DeepSeekV4Attention(Attention):
     """DeepSeek V4 attention wrapper around sparse inner attention.
 
@@ -463,17 +501,13 @@ class DeepSeekV4Attention(Attention):
         # The rescale reads the wq_b projection output with bare ops.
         remat.recompute_needs_tensor(q)
         q = _q_rms_rescale(q, eps=self.norm_eps)
-        q_nope, q_rope = torch.split(q, [self.head_dim - rd, rd], dim=-1)
 
         kv = self.wkv(x)
         # kv_norm reads the wkv projection output with bare ops.
         remat.recompute_needs_tensor(kv)
         kv = self.kv_norm(kv)
-        kv_nope, kv_rope = torch.split(kv, [self.head_dim - rd, rd], dim=-1)
 
-        q_rope, kv_rope = self.rope(q_rope, kv_rope.unsqueeze(1), positions)
-        q = torch.cat([q_nope, q_rope], dim=-1)
-        kv = torch.cat([kv_nope, kv_rope.squeeze(1)], dim=-1)
+        q, kv = _partial_rope(q, kv, positions, rope=self.rope, rope_head_dim=rd)
 
         attn_sink_param = self.attn_sink.weight.squeeze(-1)
         if self.compress_ratio == 4:
