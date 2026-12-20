@@ -18,6 +18,7 @@ import torch_remat as remat
 from torch.distributed._functional_collectives import all_reduce, wait_tensor
 from torch.utils.checkpoint import checkpoint
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.spmd_types import spmd_mesh_group, spmd_mesh_size
 from torchtitan.models.base.module import Module
@@ -348,10 +349,7 @@ class QSAIndexer(Module):
             self.q_layernorm(query_TC.unflatten(-1, (self.num_heads, self.head_dim))),
             positions,
         )
-        block_indices_GR, tail_indices_TR = (
-            metadata.block_indices_GR,
-            metadata.tail_indices_TR,
-        )
+        block_indices_GR = metadata.block_indices_GR
         num_blocks = block_indices_GR.shape[0]
 
         # Equivalent to raw_key_TK[block_indices_GR], but backward is faster.
@@ -367,21 +365,14 @@ class QSAIndexer(Module):
             self.k_layernorm(pooled_GK).unsqueeze(1), positions[block_indices_GR[:, 0]]
         ).squeeze(1)
         num_selected = min(self.block_topk, num_blocks)
-        if num_selected:
-            with torch.no_grad():
-                blocks_TB = self._select_blocks(
-                    query_THK, key_GK, metadata, num_selected=num_selected
-                )
-        else:
-            blocks_TB = torch.full(
-                (num_tokens, 0), -1, dtype=torch.long, device=x_TD.device
+        with torch.no_grad():
+            blocks_TB, selected_indices_TJ = self._select_blocks(
+                query_THK,
+                key_GK,
+                metadata,
+                num_selected=num_selected,
+                compress_ratio=self.compress_ratio,
             )
-        tokens_TBR = block_indices_GR[blocks_TB.clamp_min(0)].masked_fill(
-            (blocks_TB < 0).unsqueeze(-1), -1
-        )
-        selected_indices_TJ = torch.cat(
-            (tokens_TBR.flatten(-2), tail_indices_TR), -1
-        ).int()
         selected_scores = []
         query_THK, key_GK = query_THK.float(), key_GK.float()
         # A query selects causal blocks of its own document only (_select_blocks),
@@ -441,22 +432,53 @@ class QSAIndexer(Module):
             )
         return selected_indices_TJ, torch.cat(selected_scores)
 
-    def _select_blocks(self, query_THK, key_GK, metadata, *, num_selected):
-        """Top-k complete blocks per valid query with Attention Gym's lightning_indexer.
+    @staticmethod
+    @kernel_override("qwen3_8_flash_next_qsa_select_blocks")
+    def _select_blocks(
+        query_THK: torch.Tensor,
+        key_GK: torch.Tensor,
+        metadata: QSAIndexMetadata,
+        *,
+        num_selected: int,
+        compress_ratio: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Top-k complete blocks per valid query, and the KV tokens they select.
 
-        lightning_indexer groups each document's tokens into compress_ratio-token
-        candidates. Run it over the compacted valid tokens, so padding never forms
-        or splits a block and the candidates are exactly ``QSAIndexMetadata``'s
-        blocks; rows past the valid count return only -1. Scores rank as
-        sum_h relu(q_h . k); the positive scale is irrelevant. ReLU makes exact
-        ties common. Under deterministic algorithms the CuTe backend resolves
-        them toward earlier blocks, independent of later candidates; otherwise
-        the choice among cutoff ties is backend-defined.
+        The caller runs this under ``torch.no_grad()``: the outputs are indices,
+        with no backward. A ``qwen3_8_flash_next_qsa_select_blocks`` kernel
+        override returns, from ``query_THK`` (``[T, H, K]``), ``key_GK``
+        (``[G, K]``, one key per ``QSAIndexMetadata`` block, same dtype) and
+        ``metadata``:
 
-        Returns:
-            Selected global block ids per token in ascending order, -1 after
-            the valid ones and for padding tokens.
+        - ``blocks_TB``: int64 ``[T, num_selected]``. Query ``t`` at position
+          ``p`` among its document's valid tokens may select the document's
+          complete blocks that end at or before it, the first
+          ``(p + 1) // compress_ratio`` of them; padding tokens select none.
+          It keeps the ``num_selected`` with the highest float32 scores
+          ``sum_h relu(query_THK[t, h] . key_GK[g])`` as global block ids in
+          ascending order, then -1.
+        - ``selected_indices_TJ``: int32 ``[T, num_selected * R + R - 1]``
+          with ``R = compress_ratio``: entry ``b * R + r`` is
+          ``block_indices_GR[blocks_TB[t, b], r]`` (-1 for a -1 block), followed
+          by the ``R - 1`` entries of ``tail_indices_TR[t]``.
+
+        Attention Gym's lightning_indexer scores and ranks the blocks: it groups
+        each document's tokens into compress_ratio-token candidates. Run it over
+        the compacted valid tokens, so padding never forms or splits a block and
+        the candidates are exactly ``QSAIndexMetadata``'s blocks; rows past the
+        valid count return only -1. Its positive ``1 / sqrt(H * K)`` score scale
+        does not change the ranking. ReLU makes exact ties common. Under
+        deterministic algorithms the CuTe backend resolves them toward earlier
+        blocks, independent of later candidates; otherwise the choice among cutoff
+        ties is backend-defined. A kernel matches the reference bitwise only if it
+        ranks ties the same way.
         """
+        if not num_selected:
+            # No complete blocks to select: only the incomplete tail.
+            blocks_TB = torch.full(
+                (query_THK.shape[0], 0), -1, dtype=torch.long, device=query_THK.device
+            )
+            return blocks_TB, metadata.tail_indices_TR.int()
         compact_query_THK = query_THK[metadata.valid_indices_T]
         # The fused kernels need fp16/bf16 on SM90 or newer, as in DeepSeek-V4.
         fused = (
@@ -470,7 +492,7 @@ class QSAIndexer(Module):
             compact_query_THK.new_ones(1, *compact_query_THK.shape[:2]),
             num_selected,
             causal=True,
-            compress_ratio=self.compress_ratio,
+            compress_ratio=compress_ratio,
             cu_seqlens=metadata.cu_seqlens_N,
             cu_seqlens_k=metadata.cu_seqlens_k_N,
             impl="fused" if fused else "reference",
@@ -487,7 +509,14 @@ class QSAIndexer(Module):
             .sort(-1)
             .values
         )
-        return blocks_TB.masked_fill(blocks_TB == num_blocks, -1).long()
+        blocks_TB = blocks_TB.masked_fill(blocks_TB == num_blocks, -1).long()
+        tokens_TBR = metadata.block_indices_GR[blocks_TB.clamp_min(0)].masked_fill(
+            (blocks_TB < 0).unsqueeze(-1), -1
+        )
+        selected_indices_TJ = torch.cat(
+            (tokens_TBR.flatten(-2), metadata.tail_indices_TR), -1
+        ).int()
+        return blocks_TB, selected_indices_TJ
 
 
 class QSAIndexerLoss(AuxLoss):
