@@ -490,6 +490,7 @@ class InnerIndexer(Module):
         return topk_indices, topk_scores
 
 
+@kernel_override("sparse_indexer_teacher")
 @local_compile("indexer_teacher", is_batch_invariant=False, is_bitwise=False)
 def _sparse_indexer_teacher_chunk(
     *,
@@ -499,14 +500,31 @@ def _sparse_indexer_teacher_chunk(
     softmax_scale: float,
     num_heads: int,
 ) -> torch.Tensor:
-    """Turn a chunk of raw q.k logits into head-averaged teacher target weights."""
+    """Turn a chunk of raw q.k logits into head-averaged teacher target weights.
+
+    ``p[t, k] = sum_h exp(logits[t, h, k] * softmax_scale - lse[t, h]) / num_heads``
+    for valid slots, 0 elsewhere.
+
+    Kernel contract (T = the chunk's tokens, H = local heads, ``num_heads`` =
+    all heads; K = selected slots per query). Every argument is passed by
+    keyword:
+
+    - Inputs: ``logits_THK`` float32 ``[T, H, K]``, the unscaled q.k logits
+      of the selected keys; ``attn_lse_TH`` ``[T, H]``, the main attention
+      kernel's log-sum-exp (a transposed view of its ``[H, T]`` output, used
+      in float32); ``valid_TK`` bool ``[T, K]``, True for a usable,
+      non-padding slot.
+    - Output: float32 ``[T, K]``, ``0`` for invalid slots. The scale,
+      subtraction, exp, head sum and division are float32.
+    - No backward: the teacher target is computed without grad.
+    """
     # attn_lse_TH is from the main attention kernel: window, compressed slots and sink.
     logits_THK = logits_THK * softmax_scale - attn_lse_TH[:, :, None].float()
     logits_THK = logits_THK.masked_fill(~valid_TK[:, None], -torch.inf)
     return logits_THK.exp().sum(dim=1) / num_heads
 
 
-@kernel_override("sparse_indexer_teacher")
+@kernel_override("sparse_indexer_topk_teacher")
 def _sparse_indexer_teacher(
     q_THD: torch.Tensor,
     cmp_k_SD: torch.Tensor,
@@ -543,6 +561,9 @@ def _sparse_indexer_teacher(
       division are float32.
     - No backward: the teacher target is computed without grad. The caller
       sums the output over tensor-parallel ranks.
+
+    The reference runs each chunk's scale, exp and head sum through
+    ``_sparse_indexer_teacher_chunk``, the ``sparse_indexer_teacher`` point.
     """
     # One bf16/fp16 GEMM that sums in fp32: ~2.5x faster than the fp32 einsum below
     # (GB300), and the keys are gathered at half the size. aten::bmm.dtype has no CPU
