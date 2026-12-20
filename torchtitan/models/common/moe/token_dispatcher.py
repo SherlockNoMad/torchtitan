@@ -710,6 +710,73 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
         )
 
 
+@kernel_override("moe_permute_and_pad")
+def _permute_and_pad(
+    routed_input_RD: torch.Tensor,
+    num_global_tokens_per_local_expert_E: torch.Tensor,
+    *,
+    ep_size: int,
+    pad_multiple: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Reorder rows from rank-major to expert-major order and pad each expert's group.
+
+    Kernel contract (EP = ``ep_size``, e = local experts, R = input rows):
+
+    - Inputs: ``routed_input_RD`` ``[R, D]`` (bf16 in mixed-precision
+      training), rows grouped rank-major: segment ``(r, j)`` holds the
+      ``num_global_tokens_per_local_expert_E[r * e + j]`` rows that rank r
+      sent to local expert j. ``num_global_tokens_per_local_expert_E`` is an
+      integer ``[EP * e]`` tensor summing to R. With EP = 1 these are the
+      rows of each local expert in expert order.
+    - Group sizes: ``m[j] = round_up(max(sum_r count[r, j], pad_multiple),
+      pad_multiple)``; an expert with no rows still gets ``pad_multiple``.
+    - Outputs: the padded rows ``[P, D]`` in the input dtype, with
+      ``P = round_up(R + e * pad_multiple, pad_multiple)``, a bound on
+      ``sum_j m[j]`` that depends only on the shapes. Expert j's group starts
+      at ``sum_{i < j} m[i]`` and holds its rows from rank 0, 1, ..., EP - 1,
+      each segment in input order, then zero rows up to ``m[j]``; rows after
+      the last group are zero too. The int32 ``[P]`` input row of each output
+      row, -1 for zero rows. The int32 ``[e]`` group sizes ``m``.
+    - Backward: the gradient of ``routed_input_RD`` only.
+      ``grad_input[i] = grad_output[p]`` for the one ``p`` whose input row is
+      ``i``. The reference (autograd of the row gather from the input with a
+      zero row appended, an accumulating ``index_put``) adds each output row's
+      gradient into a zero-filled buffer, so every input row gets
+      ``0 + grad_output[p]`` (a ``-0.0`` becomes ``+0.0``), and the padding
+      rows' gradients all land in the appended row, which is dropped.
+    """
+    # MXFP8 requires groups to be permuted to expert major order AND
+    # padded to nearest multiple of 16.
+    # It also does padding to make sure the number of tokens each expert
+    # gets locally is a multiple of `pad_multiple`.
+    # Note that this will create side effects when wrapping the for-loop
+    # implementation of routed experts, as it does not need padding.
+    from torchao.prototype.moe_training.ep.permute import permute_and_pad
+
+    # ep_size=1 when EP is disabled: permute_and_pad then only pads token
+    # groups (rank-major == expert-major for a single rank).
+    e = num_global_tokens_per_local_expert_E.shape[0] // ep_size
+
+    (
+        _padded_input_shape,
+        routed_input_RD,
+        permuted_indices,
+        num_global_tokens_per_local_expert_padded_e,
+        _group_offsets,
+    ) = permute_and_pad(
+        routed_input_RD,
+        num_global_tokens_per_local_expert_E,
+        ep_size,
+        e,
+        pad_multiple,
+    )
+    return (
+        routed_input_RD,
+        permuted_indices,
+        num_global_tokens_per_local_expert_padded_e,
+    )
+
+
 class TorchAOTokenDispatcher(AllToAllTokenDispatcher):
     """Token dispatcher with token group padding for quantized grouped GEMMs.
 
@@ -805,35 +872,11 @@ class TorchAOTokenDispatcher(AllToAllTokenDispatcher):
         num_global_tokens_per_local_expert_E,
         ep_size: int,
     ):
-        # MXFP8 requires groups to be permuted to expert major order AND
-        # padded to nearest multiple of 16.
-        # It also does padding to make sure the number of tokens each expert
-        # gets locally is a multiple of `self.pad_multiple`.
-        # Note that this will create side effects when wrapping the for-loop
-        # implementation of routed experts, as it does not need padding.
-        from torchao.prototype.moe_training.ep.permute import permute_and_pad
-
-        # ep_size=1 when EP is disabled: permute_and_pad then only pads token
-        # groups (rank-major == expert-major for a single rank).
-        e = num_global_tokens_per_local_expert_E.shape[0] // ep_size
-
-        (
-            _padded_input_shape,
-            routed_input_RD,
-            permuted_indices,
-            num_global_tokens_per_local_expert_padded_e,
-            _group_offsets,
-        ) = permute_and_pad(
+        return _permute_and_pad(
             routed_input_RD,
             num_global_tokens_per_local_expert_E,
-            ep_size,
-            e,
-            self.pad_multiple,
-        )
-        return (
-            routed_input_RD,
-            permuted_indices,
-            num_global_tokens_per_local_expert_padded_e,
+            ep_size=ep_size,
+            pad_multiple=self.pad_multiple,
         )
 
     def _unpermute(self, routed_output_RD, input_shape, permuted_indices):
