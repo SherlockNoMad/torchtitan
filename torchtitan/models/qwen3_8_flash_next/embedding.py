@@ -17,6 +17,7 @@ import torch_remat as remat
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
 from torchtitan.distributed.spmd_types import spmd_mesh_group
@@ -294,6 +295,63 @@ class NGramEmbedding(Module):
         return embedding_TNE.flatten(-2)
 
 
+def _conv_shifts(kernel_size: int, dilation: int) -> list[int]:
+    """Each PLE convolution tap's distance back, in tokens, oldest tap first."""
+    return [(kernel_size - 1 - tap) * dilation for tap in range(kernel_size)]
+
+
+def _conv_output(
+    gated_TC: torch.Tensor, taps_TC: list[torch.Tensor], conv_weight_C1W: torch.Tensor
+) -> torch.Tensor:
+    conv_TC = torch.zeros_like(gated_TC, dtype=torch.float32)
+    # Cross-correlation's last coefficient multiplies the current token.
+    for tap, shifted_TC in enumerate(taps_TC):
+        conv_TC = conv_TC + shifted_TC * conv_weight_C1W[:, 0, tap].float()
+    return gated_TC + F.silu(conv_TC.to(gated_TC.dtype))
+
+
+@kernel_override("ple_conv")
+@local_compile("ple_conv", is_batch_invariant=True, is_bitwise=False)
+def _ple_conv(
+    gated_TC: torch.Tensor,
+    normed_TC: torch.Tensor,
+    document_positions_T: torch.Tensor,
+    conv_weight_C1W: torch.Tensor,
+    *,
+    dilation: int,
+) -> torch.Tensor:
+    """Add the dilated causal depthwise convolution of the normalized gated values.
+
+    Kernel contract (C = S * D channels, W = kernel width):
+
+    - Inputs: ``gated_TC`` and ``normed_TC`` ``[T, C]`` in one dtype, bf16 in
+      mixed-precision training (the gated lexical values and their grouped
+      norm); ``document_positions_T`` int64 ``[T]``, each token's
+      position in its document; ``conv_weight_C1W`` ``[C, 1, W]``, the
+      ``PLELayer.conv1d`` weight; ``dilation``, the distance between taps.
+    - Output: ``[T, C]`` in ``gated_TC.dtype``. With ``shift_w = (W - 1 - w)
+      * dilation``, ``conv_TC[t] = sum_w normed_TC[t - shift_w].float() *
+      conv_weight_C1W[:, 0, w].float()``, added tap by tap in float32 from
+      ``w = 0``, where a tap before the token's document start (the last
+      ``document_positions_T == 0`` at or before it, index 0 if none) is
+      zero; the output is ``gated_TC + silu(conv_TC rounded to the dtype)``.
+    - Backward: the gradients of ``gated_TC``, ``normed_TC`` and
+      ``conv_weight_C1W`` in their dtypes; ``document_positions_T`` takes
+      none. The weight's gradient sums over tokens.
+    """
+    indices_T = torch.arange(gated_TC.shape[0], device=gated_TC.device)
+    starts_T = document_starts(document_positions_T)
+    taps_TC = []
+    # Reset every shift at document boundaries, including under packed PP/SP.
+    for shift in _conv_shifts(conv_weight_C1W.shape[-1], dilation):
+        source_T = indices_T - shift
+        taps_TC.append(
+            normed_TC[source_T.clamp_min(0)].float()
+            * (source_T >= starts_T).unsqueeze(-1)
+        )
+    return _conv_output(gated_TC, taps_TC, conv_weight_C1W)
+
+
 class PLELayer(Module):
     """Inject lexical values into each stream with a dilated causal convolution."""
 
@@ -369,34 +427,24 @@ class PLELayer(Module):
         )
         return gated_TC, self.norm_conv(gated_TC)
 
-    @local_compile("ple_conv", is_batch_invariant=True, is_bitwise=False)
     def _conv(
         self,
         gated_TC: torch.Tensor,
         normed_TC: torch.Tensor,
         document_positions_T: torch.Tensor,
     ) -> torch.Tensor:
-        indices_T = torch.arange(gated_TC.shape[0], device=gated_TC.device)
-        starts_T = document_starts(document_positions_T)
-        taps_TC = []
-        # Reset every shift at document boundaries, including under packed PP/SP.
-        for shift in self.conv_shifts():
-            source_T = indices_T - shift
-            taps_TC.append(
-                normed_TC[source_T.clamp_min(0)].float()
-                * (source_T >= starts_T).unsqueeze(-1)
-            )
-        return self.conv_output(gated_TC, taps_TC)
+        return _ple_conv(
+            gated_TC,
+            normed_TC,
+            document_positions_T,
+            self.conv1d.weight,
+            dilation=self.dilation,
+        )
 
     def conv_shifts(self) -> list[int]:
-        kernel_size = self.conv1d.kernel_size[0]
-        return [(kernel_size - 1 - tap) * self.dilation for tap in range(kernel_size)]
+        return _conv_shifts(self.conv1d.kernel_size[0], self.dilation)
 
     def conv_output(
         self, gated_TC: torch.Tensor, taps_TC: list[torch.Tensor]
     ) -> torch.Tensor:
-        conv_TC = torch.zeros_like(gated_TC, dtype=torch.float32)
-        # Cross-correlation's last coefficient multiplies the current token.
-        for tap, shifted_TC in enumerate(taps_TC):
-            conv_TC = conv_TC + shifted_TC * self.conv1d.weight[:, 0, tap].float()
-        return gated_TC + F.silu(conv_TC.to(gated_TC.dtype))
+        return _conv_output(gated_TC, taps_TC, self.conv1d.weight)
