@@ -139,7 +139,6 @@ def _per_token_cross_entropy(
     )
 
 
-@local_compile("loss", is_batch_invariant=False, is_bitwise=False)
 def cross_entropy_and_logsumexp(
     pred: torch.Tensor,
     labels: torch.Tensor,
@@ -152,28 +151,67 @@ def cross_entropy_and_logsumexp(
     ``lse[T]`` is ``logsumexp`` over the full vocabulary, 0 for
     ``IGNORE_INDEX`` labels. Both share one logsumexp; under TP the lse comes
     from the vocab-parallel CE's existing all-reduces.
+
+    Each case runs its own function of the ``loss`` local_compile region: the
+    vocab-parallel CE under TP, else ``_local_cross_entropy_and_logsumexp``
+    (the ``cross_entropy_and_logsumexp`` kernel override point).
     """
     if spmd_mesh_size("tp") > 1:
         if global_vocab_size is None:
             raise ValueError(
                 "global_vocab_size is required for vocab-parallel cross-entropy"
             )
-        return _LossParallelCrossEntropy.apply(
-            pred,
-            labels,
-            current_spmd_mesh().get_group("tp"),  # pyrefly: ignore[missing-attribute]
-            global_vocab_size,
-            "sum",
-            True,  # return_lse; apply() is positional-only under spmd typechecking
+        return _vocab_parallel_cross_entropy_and_logsumexp(
+            pred, labels, global_vocab_size
         )
-    logits = pred.float()
-    valid = labels != IGNORE_INDEX
+    return _local_cross_entropy_and_logsumexp(pred, labels)
+
+
+@local_compile("loss", is_batch_invariant=False, is_bitwise=False)
+def _vocab_parallel_cross_entropy_and_logsumexp(
+    pred: torch.Tensor,
+    labels: torch.Tensor,
+    global_vocab_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``cross_entropy_and_logsumexp`` on TP-vocab-sharded ``pred[T, V / TP]``."""
+    return _LossParallelCrossEntropy.apply(
+        pred,
+        labels,
+        current_spmd_mesh().get_group("tp"),  # pyrefly: ignore[missing-attribute]
+        global_vocab_size,
+        "sum",
+        True,  # return_lse; apply() is positional-only under spmd typechecking
+    )
+
+
+@kernel_override("cross_entropy_and_logsumexp")
+@local_compile("loss", is_batch_invariant=False, is_bitwise=False)
+def _local_cross_entropy_and_logsumexp(
+    pred_TV: torch.Tensor, labels_T: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``cross_entropy_and_logsumexp`` at TP 1.
+
+    Kernel contract:
+
+    - Inputs: ``pred_TV`` ``[T, V]``, the logits over the full vocabulary (bf16,
+      or float32 for LM heads that return float32); ``labels_T`` ``[T]`` int64,
+      target ids in ``[0, V)``, or ``IGNORE_INDEX`` to skip a token.
+    - Outputs: ``(ce, lse_T)``, float32. With ``x = pred_TV.float()``,
+      ``lse_T[t] = logsumexp(x[t])`` ``[T]`` (0 on ignored tokens) and
+      ``ce = sum_t (lse_T[t] - x[t, labels_T[t]])`` over the labeled tokens, a
+      scalar.
+    - Backward: ``grad_pred_TV[t] = (g_ce + g_lse_T[t]) * softmax(x[t]) - g_ce *
+      onehot(labels_T[t])`` in float32 on labeled rows, 0 on ignored rows,
+      rounded once to the logits' dtype.
+    """
+    logits = pred_TV.float()
+    valid = labels_T != IGNORE_INDEX
     lse = torch.logsumexp(logits, dim=-1)
 
     # Equivalent to logits.gather(-1, labels.unsqueeze(-1)).squeeze(-1) on valid
     # rows (0 where ignored), but cheaper under torch.compile: gather's backward
     # allocates a [T, V] fp32 buffer, while nll_loss's backward fuses into logsumexp's.
-    target = -F.nll_loss(logits, labels, ignore_index=IGNORE_INDEX, reduction="none")
+    target = -F.nll_loss(logits, labels_T, ignore_index=IGNORE_INDEX, reduction="none")
     return torch.where(valid, lse - target, 0).sum(), torch.where(valid, lse, 0)
 
 
