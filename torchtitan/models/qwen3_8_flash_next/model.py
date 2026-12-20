@@ -16,6 +16,7 @@ import torch_remat as remat
 
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile, LocalCompileConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.distributed.spmd_types import (
@@ -77,9 +78,19 @@ class GatedResidual(Module):
         )
 
     @staticmethod
+    @kernel_override("gated_residual_mix_activation")
     @local_compile("gated_residual", is_batch_invariant=True, is_bitwise=False)
     def mix_activation(down_TR: torch.Tensor, num_streams: int) -> torch.Tensor:
-        """SiLU of the down projection scaled by ``1 / num_streams``."""
+        """SiLU of the down projection scaled by ``1 / num_streams``.
+
+        Kernel contract (R = mixing rank):
+
+        - Inputs: ``down_TR`` ``[T, R]``, the ``input_mix_weight_down``
+          output, bf16 in mixed-precision training; ``num_streams`` S.
+        - Output: ``silu(down_TR / num_streams)`` ``[T, R]`` in
+          ``down_TR.dtype``, the quotient and the SiLU each rounded to it.
+        - Backward: the gradient of ``down_TR`` in its dtype.
+        """
         return F.silu(down_TR / num_streams)
 
     @staticmethod
