@@ -404,6 +404,61 @@ def _muse_spark_rmsnorm(
     )
 
 
+@local_compile(
+    "muse_spark_input_scaled_rmsnorm", is_batch_invariant=False, is_bitwise=False
+)
+def _input_scaled_rms_norm(
+    x_TD: torch.Tensor,
+    weight_D: torch.Tensor | None,
+    gain_center_tensor: torch.Tensor,
+    *,
+    gain_center: float,
+    eps: float,
+) -> torch.Tensor:
+    input_dtype = x_TD.dtype
+    if weight_D is not None:
+        x_TD = _gain_centered_weight(weight_D, gain_center, gain_center_tensor) * x_TD
+    output_TD = F.rms_norm(x_TD, (x_TD.shape[-1],), None, eps)
+    return output_TD.to(input_dtype)
+
+
+@kernel_override("muse_spark_input_scaled_rmsnorm")
+def _muse_spark_input_scaled_rmsnorm(
+    x_TD: torch.Tensor,
+    weight_D: torch.Tensor | None,
+    *,
+    gain_center: float,
+    eps: float,
+) -> torch.Tensor:
+    """Scale the input by the gain-centered weight, then RMSNorm the last dim.
+
+    ``rms_norm((weight_D + gain_center) * x_TD, eps)`` without a weight, cast
+    back to ``x_TD``'s dtype. Runs the ``muse_spark_input_scaled_rmsnorm``
+    region.
+
+    Kernel contract (T = rows: tokens, or routed token copies for the routed
+    experts' output; D = the normalized dim):
+
+    - Inputs: ``x_TD`` ``[T, D]`` (the float32 residual stream, or the bf16
+      routed expert output); ``weight_D`` ``[D]``, stored minus
+      ``gain_center`` (bf16 under mixed precision). Every flavor's norm has a
+      weight; None (no input scale) comes only from a norm built without one.
+    - Output: ``[T, D]`` in ``x_TD``'s dtype. ``weight_D + gain_center``
+      rounds to the weight's dtype; its product with ``x_TD`` runs in their
+      promoted dtype; ``torch.nn.functional.rms_norm`` computes its
+      statistics in float32; the result rounds once to ``x_TD``'s dtype.
+    - Backward: the gradients of ``x_TD`` and ``weight_D`` in their dtypes;
+      the weight's sums over rows.
+    """
+    return _input_scaled_rms_norm(
+        x_TD,
+        weight_D,
+        _gain_center_tensor(gain_center),
+        gain_center=gain_center,
+        eps=eps,
+    )
+
+
 class MuseSparkRMSNorm(RMSNorm):
     @dataclass(kw_only=True, slots=True)
     class Config(RMSNorm.Config):
@@ -414,13 +469,6 @@ class MuseSparkRMSNorm(RMSNorm):
         self.gain_center = config.gain_center
         # For compiled callers: see _gain_centered_weight.
         self._gain_center_tensor = _gain_center_tensor(config.gain_center)
-
-    def _get_effective_weight(self) -> torch.Tensor | None:
-        if self.weight is None:
-            return None
-        if torch.compiler.is_compiling():
-            return self.weight + self._gain_center_tensor
-        return self.weight + self.gain_center
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         if torch.compiler.is_compiling():
@@ -443,16 +491,20 @@ class MuseSparkRMSNormWithInputScale(MuseSparkRMSNorm):
     class Config(MuseSparkRMSNorm.Config):
         pass
 
-    @local_compile(
-        "muse_spark_input_scaled_rmsnorm", is_batch_invariant=False, is_bitwise=False
-    )
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        input_dtype = input.dtype
-        effective_weight_D = self._get_effective_weight()
-        if effective_weight_D is not None:
-            input = effective_weight_D * input
-        output_TD = F.rms_norm(input, self.normalized_shape, None, self.eps)
-        return output_TD.to(input_dtype)
+        if torch.compiler.is_compiling():
+            # Traced by an enclosing compiled function, such as the
+            # moe_masked_output_postprocess region: as in MuseSparkRMSNorm.
+            return _input_scaled_rms_norm(
+                input,
+                self.weight,
+                self._gain_center_tensor,
+                gain_center=self.gain_center,
+                eps=self.eps,
+            )
+        return _muse_spark_input_scaled_rmsnorm(
+            input, self.weight, gain_center=self.gain_center, eps=self.eps
+        )
 
 
 @kernel_override("muse_spark_residual")
