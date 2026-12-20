@@ -314,6 +314,96 @@ class MuseSparkAttention(GQAttention):
         )
 
 
+def _gain_center_tensor(gain_center: float) -> torch.Tensor:
+    """``gain_center`` as the fp32 CPU scalar that compiled norm regions read."""
+    return torch.tensor(gain_center, dtype=torch.float32, device="cpu")
+
+
+def _gain_centered_weight(
+    weight_D: torch.Tensor,
+    gain_center: float,
+    gain_center_tensor: torch.Tensor,
+) -> torch.Tensor:
+    """``weight_D + gain_center``, a gain-centered norm's effective weight.
+
+    Compiled code reads gain_center from ``gain_center_tensor``, its fp32 CPU
+    copy, so every graph takes it as an input and saves the same tensors. A
+    float is baked into layer 0's graph, and remat recompute of layer 0 can run
+    layer 1's graph, which saves different tensors (CheckpointError). Eager
+    keeps the float: SPMD typechecking rejects untyped tensors.
+    TODO(pytorch/pytorch#166926): drop the copy once recompute reuses the
+    forward's graph.
+    """
+    if torch.compiler.is_compiling():
+        return weight_D + gain_center_tensor
+    return weight_D + gain_center
+
+
+# Limit 32, not the default 8: all residual-stream norms share this region. Pretraining uses 12
+# graphs (weight or none, 8192- or 4096-wide weight, FSDP-wrapped or plain). An RL trainer adds a
+# no_grad log-prob pass and micro-batches of varying token counts: 22 graphs measured on Muse Spark
+# with the dapo_math recipe's LoRA setup, so 16 fails the first training step (fullgraph=True).
+@local_compile(
+    "muse_spark_rmsnorm",
+    is_batch_invariant=False,
+    is_bitwise=False,
+    recompile_limit=32,
+)
+def _rms_norm(
+    x_TD: torch.Tensor,
+    weight_D: torch.Tensor | None,
+    gain_center_tensor: torch.Tensor,
+    *,
+    gain_center: float,
+    eps: float,
+) -> torch.Tensor:
+    input_dtype = x_TD.dtype
+    effective_weight_D = None
+    if weight_D is not None:
+        effective_weight_D = _gain_centered_weight(
+            weight_D, gain_center, gain_center_tensor
+        )
+        # F.rms_norm runs one fused kernel only when weight and input dtypes match.
+        # Without the cast, the fp32 stream and a bf16 weight run ~20 small kernels.
+        effective_weight_D = effective_weight_D.to(input_dtype)
+    output_TD = F.rms_norm(x_TD, (x_TD.shape[-1],), effective_weight_D, eps)
+    return output_TD.to(input_dtype)
+
+
+@kernel_override("muse_spark_rmsnorm")
+def _muse_spark_rmsnorm(
+    x_TD: torch.Tensor,
+    weight_D: torch.Tensor | None,
+    *,
+    gain_center: float,
+    eps: float,
+) -> torch.Tensor:
+    """RMSNorm over the last dim with the gain-centered weight.
+
+    ``rms_norm(x_TD, (weight_D + gain_center).to(x_TD.dtype), eps)``, without a
+    weight when ``weight_D`` is None. Runs the ``muse_spark_rmsnorm`` region.
+
+    Kernel contract (T = tokens, D = the normalized dim):
+
+    - Inputs: ``x_TD`` ``[T, D]`` (the float32 residual stream, or bf16);
+      ``weight_D`` ``[D]``, stored minus ``gain_center`` (bf16 under mixed
+      precision), or None for a norm without a weight.
+    - Output: ``[T, D]`` in ``x_TD``'s dtype. ``weight_D + gain_center``
+      rounds to the weight's dtype, then casts to ``x_TD``'s;
+      ``torch.nn.functional.rms_norm`` computes its statistics in float32 and
+      rounds once.
+    - Backward: the gradients of ``x_TD`` and ``weight_D`` in their dtypes;
+      the weight's sums over tokens.
+    """
+    return _rms_norm(
+        x_TD,
+        weight_D,
+        _gain_center_tensor(gain_center),
+        gain_center=gain_center,
+        eps=eps,
+    )
+
+
 class MuseSparkRMSNorm(RMSNorm):
     @dataclass(kw_only=True, slots=True)
     class Config(RMSNorm.Config):
@@ -322,14 +412,8 @@ class MuseSparkRMSNorm(RMSNorm):
     def __init__(self, config: Config):
         super().__init__(config)
         self.gain_center = config.gain_center
-        # Compiled code reads gain_center from this tensor, so every graph takes it as an
-        # input and saves the same tensors. A float is baked into layer 0's graph, and remat
-        # recompute of layer 0 can run layer 1's graph, which saves different tensors
-        # (CheckpointError). Eager keeps the float: SPMD typechecking rejects untyped tensors.
-        # TODO(pytorch/pytorch#166926): drop the copy once recompute reuses the forward's graph.
-        self._gain_center_tensor = torch.tensor(
-            config.gain_center, dtype=torch.float32, device="cpu"
-        )
+        # For compiled callers: see _gain_centered_weight.
+        self._gain_center_tensor = _gain_center_tensor(config.gain_center)
 
     def _get_effective_weight(self) -> torch.Tensor | None:
         if self.weight is None:
@@ -338,30 +422,20 @@ class MuseSparkRMSNorm(RMSNorm):
             return self.weight + self._gain_center_tensor
         return self.weight + self.gain_center
 
-    # Limit 32, not the default 8: all residual-stream norms share this region. Pretraining uses 12
-    # graphs (weight or none, 8192- or 4096-wide weight, FSDP-wrapped or plain). An RL trainer adds a
-    # no_grad log-prob pass and micro-batches of varying token counts: 22 graphs measured on Muse Spark
-    # with the dapo_math recipe's LoRA setup, so 16 fails the first training step (fullgraph=True).
-    @local_compile(
-        "muse_spark_rmsnorm",
-        is_batch_invariant=False,
-        is_bitwise=False,
-        recompile_limit=32,
-    )
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        input_dtype = input.dtype
-        effective_weight_D = self._get_effective_weight()
-        if effective_weight_D is not None:
-            # F.rms_norm runs one fused kernel only when weight and input dtypes match.
-            # Without the cast, the fp32 stream and a bf16 weight run ~20 small kernels.
-            effective_weight_D = effective_weight_D.to(input_dtype)
-        output_TD = F.rms_norm(
-            input,
-            self.normalized_shape,
-            effective_weight_D,
-            self.eps,
+        if torch.compiler.is_compiling():
+            # Traced by an enclosing compiled function: run the region's ops with
+            # this module's gain_center tensor, outside the kernel override point.
+            return _rms_norm(
+                input,
+                self.weight,
+                self._gain_center_tensor,
+                gain_center=self.gain_center,
+                eps=self.eps,
+            )
+        return _muse_spark_rmsnorm(
+            input, self.weight, gain_center=self.gain_center, eps=self.eps
         )
-        return output_TD.to(input_dtype)
 
 
 class MuseSparkRMSNormWithInputScale(MuseSparkRMSNorm):
