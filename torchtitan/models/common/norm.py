@@ -16,6 +16,7 @@ from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.activation import Sigmoid, SiLU, UnaryActivationFn
+from torchtitan.models.common.nn_modules import RMSNorm
 
 # T = tokens, D = model dimension, H = heads, V = value head dimension.
 
@@ -133,7 +134,43 @@ class GatedRMSNorm(Module):
         return (normalized * self.activation_fn(gate.float())).to(input_dtype)
 
 
+@kernel_override("residual_sum_and_rmsnorm")
 @local_compile("residual_sum_and_norm", is_batch_invariant=False, is_bitwise=False)
+def _residual_sum_and_rmsnorm(
+    residual_TD: torch.Tensor,
+    delta_TD: torch.Tensor,
+    weight_D: torch.Tensor,
+    *,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``residual_sum_and_norm`` with an ``RMSNorm``: ``(h, rms_norm(h, weight_D))``.
+
+    Kernel contract:
+
+    - Inputs: ``residual_TD`` and ``delta_TD`` ``[T, D]`` in one dtype, bf16 in
+      mixed-precision training; ``weight_D`` ``[D]`` in that dtype (FSDP mixed
+      precision casts it).
+    - Outputs: ``h_TD = residual_TD + delta_TD`` rounded to the input dtype, and
+      ``F.rms_norm(h_TD, (D,), weight_D, eps)``: statistics and normalization in
+      float32, rounded once to the input dtype. Both ``[T, D]``.
+    - Backward: the gradients of ``residual_TD`` and ``delta_TD``, each the sum
+      of ``h_TD``'s output gradient and the norm's input gradient in the input
+      dtype, and of ``weight_D``, summed over T in float32.
+    """
+    h_TD = residual_TD + delta_TD
+    return h_TD, F.rms_norm(h_TD, (h_TD.shape[-1],), weight_D, eps)
+
+
+@local_compile("residual_sum_and_norm", is_batch_invariant=False, is_bitwise=False)
+def _residual_sum_and_norm(
+    residual_TD: torch.Tensor,
+    delta_TD: torch.Tensor,
+    norm: nn.Module,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    h_TD = residual_TD + delta_TD
+    return h_TD, norm(h_TD)
+
+
 def residual_sum_and_norm(
     residual_TD: torch.Tensor,
     delta_TD: torch.Tensor,
@@ -141,11 +178,18 @@ def residual_sum_and_norm(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return the residual sum and its module-normalized value.
 
+    An ``RMSNorm`` with a weight runs as the ``residual_sum_and_rmsnorm``
+    kernel override point.
+
     Example:
         x, ffn_input = residual_sum_and_norm(x, attn_out, self.ffn_norm)
     """
-    h_TD = residual_TD + delta_TD
-    return h_TD, norm(h_TD)
+    # Exact type: a subclass may normalize differently (Inkling2RMSNorm).
+    if type(norm) is RMSNorm and norm.weight is not None and norm.eps is not None:
+        return _residual_sum_and_rmsnorm(
+            residual_TD, delta_TD, norm.weight, eps=norm.eps
+        )
+    return _residual_sum_and_norm(residual_TD, delta_TD, norm)
 
 
 __all__ = ["GatedRMSNorm", "residual_sum_and_norm"]
