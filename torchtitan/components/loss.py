@@ -19,6 +19,7 @@ from torch.distributed.device_mesh import DeviceMesh
 
 from torchtitan.config import Function
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.spmd_types import current_spmd_mesh, spmd_mesh_size
 
@@ -415,11 +416,23 @@ class CrossEntropyLoss(Loss[torch.Tensor]):
         return loss, metrics
 
 
+@kernel_override("mse_loss")
 @local_compile("loss", is_batch_invariant=False, is_bitwise=False)
-def mse_loss(pred: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
-    """MSE loss with sum reduction for Transformer models training."""
+def mse_loss(pred_BLC: torch.Tensor, labels_BLC: torch.Tensor) -> torch.Tensor:
+    """MSE loss with sum reduction for Transformer models training.
+
+    Kernel contract:
+
+    - Inputs: ``pred_BLC``, the prediction, and ``labels_BLC``, the target, of
+      the same shape and dtype (Flux: the ``[B, L, C]`` bf16 flow-matching
+      velocity of the packed image latents and its target).
+    - Output: ``sum((pred_BLC.float() - labels_BLC.float()) ** 2)``, a float32
+      scalar.
+    - Backward: ``grad_pred_BLC = 2 * g * (pred - labels)`` in float32,
+      rounded once to the prediction's dtype; the target takes no gradient.
+    """
     return torch.nn.functional.mse_loss(
-        pred.float(), labels.float().detach(), reduction="sum"
+        pred_BLC.float(), labels_BLC.float().detach(), reduction="sum"
     )
 
 
