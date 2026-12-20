@@ -149,6 +149,41 @@ def _split_qkv(
     )
 
 
+@kernel_override("muse_spark_attention_output")
+@local_compile(
+    "muse_spark_attention_output", is_batch_invariant=False, is_bitwise=False
+)
+def _flatten_attention_output(
+    output_TNH: torch.Tensor,
+    output_gate_TO: torch.Tensor | None,
+    *,
+    norm_eps: float,
+) -> torch.Tensor:
+    """RMS-normalize each head of the attention output, flatten the heads, and gate.
+
+    ``rms_norm(output_TNH, eps).reshape(T, N * H) * sigmoid(output_gate_TO)``;
+    ungated when ``output_gate_TO`` is None.
+
+    Kernel contract (T = tokens, N = local query heads, H = head dim):
+
+    - Inputs: ``output_TNH`` ``[T, N, H]``, the inner attention's output (bf16
+      in mixed-precision training; any strides); ``output_gate_TO``
+      ``[T, N * H]`` in the same dtype, the output gate's logits, or None.
+    - Output: contiguous ``[T, N * H]`` in the input dtype.
+      ``torch.nn.functional.rms_norm`` over H without a weight (statistics in
+      float32, rounded once); the sigmoid and the gating product each round
+      to the input dtype.
+    - Backward: the gradients of ``output_TNH`` and ``output_gate_TO`` in
+      their dtype.
+    """
+    output_TNH = output_TNH.contiguous()
+    output_TNH = F.rms_norm(output_TNH, (output_TNH.shape[-1],), None, norm_eps)
+    output_TO = output_TNH.reshape(output_TNH.shape[0], -1)
+    if output_gate_TO is not None:
+        output_TO = output_TO * torch.sigmoid(output_gate_TO)
+    return output_TO
+
+
 class MuseSparkAttention(GQAttention):
     @dataclass(kw_only=True, slots=True)
     class Config(GQAttention.Config):
@@ -265,22 +300,18 @@ class MuseSparkAttention(GQAttention):
             query_TNH, key_TKH = self.rope(query_TNH, key_TKH, positions)
         return query_TNH, key_TKH, value_TKH
 
-    @local_compile(
-        "muse_spark_attention_output", is_batch_invariant=False, is_bitwise=False
-    )
     def _flatten_attention_output(
         self,
         output_TNH: torch.Tensor,
         output_gate_TO: torch.Tensor | None,
     ) -> torch.Tensor:
-        """Flatten the heads, applying the configured per-head norm and sigmoid gate."""
-        output_TNH = output_TNH.contiguous()
-        if self.output_norm is not None:
-            output_TNH = self.output_norm(output_TNH)
-        output_TO = output_TNH.reshape(output_TNH.shape[0], -1)
-        if output_gate_TO is not None:
-            output_TO = output_TO * torch.sigmoid(output_gate_TO)
-        return output_TO
+        """Flatten the heads, applying the per-head output norm and sigmoid gate."""
+        # Every flavor's output norm is a weightless RMSNorm over each head.
+        if self.output_norm is None or self.output_norm.weight is not None:
+            raise ValueError("MuseSparkAttention needs a weightless output_norm.")
+        return _flatten_attention_output(
+            output_TNH, output_gate_TO, norm_eps=self.output_norm.eps
+        )
 
 
 class MuseSparkRMSNorm(RMSNorm):
