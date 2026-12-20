@@ -676,6 +676,7 @@ class SparseIndexerLoss(AuxLoss):
         return p_TK
 
     @staticmethod
+    @kernel_override("sparse_indexer_kl")
     @local_compile("indexer_loss", is_batch_invariant=False, is_bitwise=False)
     def _logged_kl(
         p_TK: torch.Tensor,
@@ -685,7 +686,24 @@ class SparseIndexerLoss(AuxLoss):
         *,
         mass_weighted: bool,
     ) -> torch.Tensor:
-        """Compute summed per-token KL over valid sparse-indexer slots."""
+        """Compute summed per-token KL over valid sparse-indexer slots.
+
+        ``kl = sum_{t, k valid} xlogy(w, t_TK) - w * log_softmax(logits_TK)``
+        with ``w = p_TK if mass_weighted else t_TK``; the log-softmax runs over
+        each token's valid slots (a token without any gets a uniform row, then
+        masked out).
+
+        Kernel contract (T = tokens, K = selected slots per token):
+
+        - Inputs: ``p_TK`` float32 ``[T, K]``, the head-averaged teacher;
+          ``t_TK`` float32 ``[T, K]``, its L1 normalization per token;
+          ``logits_TK`` float32 ``[T, K]``, the upcast indexer scores
+          (``-inf`` in unusable slots); ``slot_valid_TK`` bool ``[T, K]``,
+          True for a usable, non-padding slot.
+        - Output: the summed KL, a float32 scalar; every op is float32.
+        - Backward: the gradient of ``logits_TK`` only (the teacher takes
+          none), 0 in invalid slots.
+        """
         log_student_TK = F.log_softmax(
             logits_TK.masked_fill(~slot_valid_TK, -torch.inf).masked_fill(
                 ~slot_valid_TK.any(dim=-1, keepdim=True), 0.0
