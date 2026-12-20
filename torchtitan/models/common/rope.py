@@ -15,6 +15,7 @@ from typing import Literal
 import spmd_types as spmd
 import torch
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.models.base.module import Module
 
@@ -598,7 +599,9 @@ class CosSinVisionRoPE(RoPE):
             if self.scaling is not None:
                 raise ValueError("CosSinVisionRoPE does not support frequency scaling.")
 
+    # No local_compile region covers this rotation: RoPE.forward runs eagerly.
     @staticmethod
+    @kernel_override("cos_sin_vision_rope")
     def apply_rotary_emb(
         query: torch.Tensor,
         key: torch.Tensor | None,
@@ -606,6 +609,28 @@ class CosSinVisionRoPE(RoPE):
         *,
         inverse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Rotate the vision query and key by the 2D cos/sin cache.
+
+        Kernel contract (``cos_sin_vision_rope``), with ``Dh`` the head dim:
+
+        - ``query``: ``[T, H, Dh]`` (bf16 in training), ``H`` the rank-local
+          heads. ``key``: the same shape and dtype, or ``None``.
+        - ``rope_cache``: float32 ``[T, 1, 2 * Dh]`` from ``_reshape_cache``,
+          ``cos = rope_cache[..., :Dh]`` and ``sin = rope_cache[..., Dh:]``,
+          broadcast over heads; it does not require grad.
+        - Each of ``query`` and ``key`` becomes, in float32,
+          ``out = x * cos + rotate_half(x) * sin`` with ``x`` upcast to
+          float32 and ``rotate_half(x) = cat(-x[..., Dh/2:], x[..., :Dh/2])``,
+          cast once to the input dtype. Eager rounds both products to float32
+          before the add.
+        - Returns ``out_query`` if ``key`` is ``None``, else
+          ``(out_query, out_key)``. ``inverse=True`` raises
+          ``NotImplementedError``.
+        - Backward: ``grad = g * cos + rotate_half_t(g * sin)`` for each of
+          ``query`` and ``key``, with ``g`` the output gradient in float32,
+          ``rotate_half_t(y) = cat(y[..., Dh/2:], -y[..., :Dh/2])``, summed in
+          float32 and cast once to the input dtype.
+        """
         return CosSinRoPE.apply_rotary_emb(query, key, rope_cache, inverse=inverse)
 
     def _precompute_cache(self) -> torch.Tensor:
