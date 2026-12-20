@@ -350,6 +350,42 @@ class MuseSparkRMSNormWithInputScale(MuseSparkRMSNorm):
         return output_TD.to(input_dtype)
 
 
+@kernel_override("muse_spark_residual")
+@local_compile("muse_spark_residual", is_batch_invariant=True, is_bitwise=False)
+def _norm_preserving_residual(
+    stream_TD: torch.Tensor,
+    branch_TD: torch.Tensor,
+    gate_D: torch.Tensor,
+    *,
+    temperature: float,
+    eps: float,
+) -> torch.Tensor:
+    """Add a branch to the residual stream with gated, norm-preserving weights.
+
+    With ``s = fp32(gate_D) / temperature``: ``beta = sigmoid(s)``,
+    ``alpha = sqrt(max(sigmoid(-s) * (1 + beta), eps))`` and the output is
+    ``alpha * stream_TD + beta * branch_TD``.
+
+    Kernel contract (T = tokens, D = model dim):
+
+    - Inputs: ``stream_TD`` ``[T, D]``, the residual stream (float32, the
+      ``residual_dtype``); ``branch_TD`` ``[T, D]``, the attention or
+      feed-forward branch (bf16), cast to the stream's dtype; ``gate_D``
+      ``[D]``, the gate parameter (bf16 under mixed precision).
+    - Output: ``[T, D]`` in the stream's dtype. The coefficients, both
+      products and their sum are float32 (without FMA contraction in the
+      reference), rounded once to the stream's dtype.
+    - Backward: the gradients of all three inputs in their dtypes; the gate's
+      sums over tokens.
+    """
+    scaled_gate_1D = gate_D.reshape(1, -1).float() / temperature
+    beta_1D = torch.sigmoid(scaled_gate_1D)
+    alpha_squared_1D = torch.sigmoid(-scaled_gate_1D) * (1.0 + beta_1D)
+    alpha_1D = torch.sqrt(torch.clamp(alpha_squared_1D, min=eps))
+    output_TD = alpha_1D * stream_TD + beta_1D * branch_TD.to(stream_TD.dtype)
+    return output_TD.to(stream_TD.dtype)
+
+
 class MuseSparkNormPreservingResidualConnection(Module):
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
@@ -363,25 +399,18 @@ class MuseSparkNormPreservingResidualConnection(Module):
         self.eps = config.eps
         self.gate = nn.Parameter(torch.empty(config.dim))
 
-    def _coefficients(
-        self,
-        scaled_gate_1D: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        beta_1D = torch.sigmoid(scaled_gate_1D)
-        alpha_squared_1D = torch.sigmoid(-scaled_gate_1D) * (1.0 + beta_1D)
-        alpha_1D = torch.sqrt(torch.clamp(alpha_squared_1D, min=self.eps))
-        return alpha_1D, beta_1D
-
-    @local_compile("muse_spark_residual", is_batch_invariant=True, is_bitwise=False)
     def forward(
         self,
         stream_TD: torch.Tensor,
         branch_TD: torch.Tensor,
     ) -> torch.Tensor:
-        scaled_gate_1D = self.gate.reshape(1, -1).float() / self.temperature
-        alpha_1D, beta_1D = self._coefficients(scaled_gate_1D)
-        output_TD = alpha_1D * stream_TD + beta_1D * branch_TD.to(stream_TD.dtype)
-        return output_TD.to(stream_TD.dtype)
+        return _norm_preserving_residual(
+            stream_TD,
+            branch_TD,
+            self.gate,
+            temperature=self.temperature,
+            eps=self.eps,
+        )
 
 
 class MuseSparkEmbeddingWithNorm(Module):
