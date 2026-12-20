@@ -110,11 +110,25 @@ class GatedResidual(Module):
         return 2 * (inject_TS / num_streams).sigmoid()
 
     @staticmethod
+    @kernel_override("gated_residual_read_streams")
     @local_compile("gated_residual", is_batch_invariant=True, is_bitwise=False)
     def read_streams(
         read_logits_TC: torch.Tensor, x_norm_TC: torch.Tensor, num_streams: int
     ) -> torch.Tensor:
-        """Average the streams weighted by their sigmoid read gates."""
+        """Average the streams weighted by their sigmoid read gates.
+
+        Kernel contract (S = num_streams, C = S * D):
+
+        - Inputs: ``read_logits_TC`` ``[T, C]``, the ``input_mix_weight_up``
+          output, and ``x_norm_TC`` ``[T, C]``, the normalized streams side by
+          side, in one dtype, bf16 in mixed-precision training;
+          ``num_streams`` S.
+        - Output: ``mean_S(sigmoid(read_logits_TSD) * x_norm_TSD)`` ``[T, D]``
+          in the input dtype: the sigmoid and the product rounded to it, the
+          mean accumulated in float32 and rounded once.
+        - Backward: the gradients of ``read_logits_TC`` and ``x_norm_TC`` in
+          their dtype.
+        """
         read_TSD = read_logits_TC.sigmoid().unflatten(-1, (num_streams, -1))
         return (read_TSD * x_norm_TC.unflatten(-1, (num_streams, -1))).mean(-2)
 
