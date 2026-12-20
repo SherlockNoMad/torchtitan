@@ -13,10 +13,12 @@ import torch.nn.functional as F
 
 from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile
+from torchtitan.models.common.activation import Sigmoid
 from torchtitan.models.common.norm import GatedRMSNorm
 from torchtitan.models.qwen3_5.model import OffsetRMSNorm
 
-# T = tokens, S = residual streams, D = features, C = S * D, H = heads.
+# T = tokens, S = residual streams, D = features, C = S * D, H = heads,
+# V = value head dimension.
 
 
 @kernel_override("grouped_offset_rmsnorm")
@@ -69,18 +71,57 @@ class GroupedOffsetRMSNorm(OffsetRMSNorm):
         )
 
 
+@kernel_override("input_dtype_sigmoid_gated_rmsnorm")
+@local_compile("gated_rmsnorm", is_batch_invariant=False, is_bitwise=False)
+def _input_dtype_sigmoid_gated_rmsnorm(
+    x_THV: torch.Tensor,
+    gate_THV: torch.Tensor,
+    weight_V: torch.Tensor,
+    *,
+    eps: float,
+) -> torch.Tensor:
+    """``InputDtypeGatedRMSNorm`` with ``Sigmoid``, as Flash-Next's GatedDeltaNet runs it.
+
+    Kernel contract:
+
+    - Inputs: ``x_THV`` and ``gate_THV`` ``[T, H, V]``, bf16 in mixed-precision
+      training; ``weight_V`` ``[V]`` in ``x_THV``'s dtype (FSDP mixed precision
+      casts it).
+    - Output: ``[T, H, V]`` in ``x_THV``'s dtype:
+      ``F.rms_norm(x_THV.float(), (V,), eps=eps)`` (no weight, float32)
+      rounded to ``x_THV``'s dtype, times ``weight_V`` in that dtype, then
+      times ``sigmoid(gate_THV.float())`` in float32, rounded once.
+    - Backward: the gradients of ``x_THV``, ``gate_THV`` and ``weight_V`` in
+      their dtypes, autograd's of the ops above; the weight gradient reduces
+      over T and H as autograd does for the ``x_THV``-dtype product.
+    """
+    normalized_THV = F.rms_norm(x_THV.float(), (x_THV.shape[-1],), eps=eps)
+    normalized_THV = normalized_THV.to(x_THV.dtype) * weight_V
+    return (normalized_THV * torch.sigmoid(gate_THV.float())).to(x_THV.dtype)
+
+
 class InputDtypeGatedRMSNorm(GatedRMSNorm):
     """Round the unweighted RMSNorm before the learned scale and FP32 gate.
 
-    This ordering matches the released Qwen4Exp reference in BF16.
+    This ordering matches the released Qwen4Exp reference in BF16. A
+    ``Sigmoid`` gate runs as the ``input_dtype_sigmoid_gated_rmsnorm`` kernel
+    override point.
     """
 
     @dataclass(kw_only=True, slots=True)
     class Config(GatedRMSNorm.Config):
         pass
 
-    @local_compile("gated_rmsnorm", is_batch_invariant=False, is_bitwise=False)
     def forward(self, input: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        # Exact type: a subclass may compute another activation.
+        if type(self.activation_fn) is Sigmoid:
+            return _input_dtype_sigmoid_gated_rmsnorm(
+                input, gate, self.weight, eps=self.eps
+            )
+        return self._gated_rmsnorm(input, gate)
+
+    @local_compile("gated_rmsnorm", is_batch_invariant=False, is_bitwise=False)
+    def _gated_rmsnorm(self, input: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         input_THD, gate_THD = input, gate
         normalized_THD = F.rms_norm(
             input_THD.float(), (input_THD.shape[-1],), eps=self.eps
