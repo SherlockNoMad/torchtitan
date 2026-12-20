@@ -51,7 +51,6 @@ class Loss(Function[LossResult], Generic[LossInputT], ABC):
         ...
 
 
-@local_compile("loss", is_batch_invariant=False, is_bitwise=False)
 def cross_entropy_loss(
     pred: torch.Tensor,
     labels: torch.Tensor,
@@ -66,6 +65,10 @@ def cross_entropy_loss(
     the loss kernels, which saves both time and memory. The vocab-parallel path
     takes ``pred`` as is and upcasts internally, so the compiled region can save
     the low-precision input for backward instead of an fp32 copy.
+
+    Each case runs its own function of the ``loss`` local_compile region: the
+    vocab-parallel CE under TP, else ``_summed_cross_entropy`` (the
+    ``cross_entropy_loss`` kernel override point) or the per-token CE.
     """
     if reduction not in ("sum", "none"):
         raise ValueError(f"Unsupported cross-entropy reduction: {reduction}")
@@ -74,18 +77,64 @@ def cross_entropy_loss(
             raise ValueError(
                 "global_vocab_size is required for vocab-parallel cross-entropy"
             )
-        return _LossParallelCrossEntropy.apply(
-            pred,
-            labels,
-            current_spmd_mesh().get_group("tp"),  # pyrefly: ignore[missing-attribute]
-            global_vocab_size,
-            reduction,
-        )
+        return _vocab_parallel_cross_entropy(pred, labels, global_vocab_size, reduction)
+    if reduction == "sum":
+        return _summed_cross_entropy(pred, labels)
+    return _per_token_cross_entropy(pred, labels)
 
-    return torch.nn.functional.cross_entropy(
-        pred.float(),
+
+@local_compile("loss", is_batch_invariant=False, is_bitwise=False)
+def _vocab_parallel_cross_entropy(
+    pred: torch.Tensor,
+    labels: torch.Tensor,
+    global_vocab_size: int,
+    reduction: Literal["sum", "none"],
+) -> torch.Tensor:
+    """``cross_entropy_loss`` on TP-vocab-sharded ``pred[T, V / TP]``."""
+    return _LossParallelCrossEntropy.apply(
+        pred,
         labels,
-        reduction=reduction,
+        current_spmd_mesh().get_group("tp"),  # pyrefly: ignore[missing-attribute]
+        global_vocab_size,
+        reduction,
+    )
+
+
+@kernel_override("cross_entropy_loss")
+@local_compile("loss", is_batch_invariant=False, is_bitwise=False)
+def _summed_cross_entropy(
+    pred_TV: torch.Tensor, labels_T: torch.Tensor
+) -> torch.Tensor:
+    """``cross_entropy_loss`` with ``reduction="sum"`` at TP 1.
+
+    Kernel contract:
+
+    - Inputs: ``pred_TV`` ``[T, V]``, the logits over the full vocabulary (bf16,
+      or float32 for LM heads that return float32); ``labels_T`` ``[T]`` int64,
+      target ids in ``[0, V)``, or ``IGNORE_INDEX`` to skip a token.
+    - Output: ``sum_t (logsumexp(x[t]) - x[t, labels_T[t]])`` over the labeled
+      tokens, with ``x = pred_TV.float()``, a float32 scalar.
+    - Backward: ``grad_pred_TV[t] = g * (softmax(x[t]) - onehot(labels_T[t]))``
+      in float32 on labeled rows, 0 on ignored rows, rounded once to the logits'
+      dtype.
+    """
+    return torch.nn.functional.cross_entropy(
+        pred_TV.float(),
+        labels_T,
+        reduction="sum",
+        ignore_index=IGNORE_INDEX,
+    )
+
+
+@local_compile("loss", is_batch_invariant=False, is_bitwise=False)
+def _per_token_cross_entropy(
+    pred_TV: torch.Tensor, labels_T: torch.Tensor
+) -> torch.Tensor:
+    """``cross_entropy_loss`` with ``reduction="none"`` at TP 1."""
+    return torch.nn.functional.cross_entropy(
+        pred_TV.float(),
+        labels_T,
+        reduction="none",
         ignore_index=IGNORE_INDEX,
     )
 
