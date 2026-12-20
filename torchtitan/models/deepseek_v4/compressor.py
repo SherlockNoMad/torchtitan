@@ -339,12 +339,30 @@ class Indexer(Module):
         )
 
 
+@kernel_override("sparse_indexer_scores")
 @local_compile("sparse_indexer_scores", is_batch_invariant=False, is_bitwise=False)
 def _weighted_relu_scores(
     logits_THK: torch.Tensor,
     idx_w_TH: torch.Tensor,
     valid_TK: torch.Tensor,
 ) -> torch.Tensor:
+    """Head-weighted sum of the ReLU'd indexer logits of each selected slot.
+
+    ``score[t, k] = sum_h relu(logits[t, h, k]) * idx_w[t, h]`` where
+    ``valid_TK``, ``-inf`` elsewhere.
+
+    Kernel contract (T = query tokens, H = index heads, K = selected slots):
+
+    - Inputs: ``logits_THK`` ``[T, H, K]`` (the selected keys' q.k logits)
+      and ``idx_w_TH`` ``[T, H]`` (the scaled head weights), in one dtype
+      (bf16 in mixed-precision training); ``valid_TK`` bool ``[T, K]``.
+    - Output: ``[T, K]`` in the logits' dtype, ``-inf`` where not
+      ``valid_TK``. Reference rounding: the product of the ReLU'd logits and
+      the weights rounds to the input dtype; the head sum accumulates in
+      float32 and rounds once.
+    - Backward: the gradients of ``logits_THK`` and ``idx_w_TH`` in their
+      dtype; invalid slots contribute nothing.
+    """
     topk_scores_TK = (logits_THK.relu() * idx_w_TH.unsqueeze(-1)).sum(dim=1)
     return topk_scores_TK.masked_fill(~valid_TK, -torch.inf)
 
