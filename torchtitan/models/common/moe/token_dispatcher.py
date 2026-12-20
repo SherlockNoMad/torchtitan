@@ -95,6 +95,43 @@ def _weighted_gather_sum(
     return (rows_TKD * topk_scores_TK.float().unsqueeze(-1)).sum(dim=1).to(output_dtype)
 
 
+@kernel_override("moe_sort_routes_by_expert")
+def _sort_routes_by_expert(
+    x_TD: torch.Tensor,
+    topk_expert_ids_TK: torch.Tensor,
+    *,
+    expert_ids_sort_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Group tokens by expert and record the sorted row for each flat route.
+
+    ``route_indices_experts_sorted_N = argsort(topk_expert_ids_TK.view(-1),
+    stable=True)`` lists the N = T * K routes (route ``t * K + k``) by ascending
+    expert id, ties by ascending route. Returns:
+
+    - ``routed_input_ND[n] = x_TD[route_indices_experts_sorted_N[n] // K]``, in
+      ``x_TD.dtype``;
+    - ``row_of_route_N``, the int64 inverse permutation
+      (``row_of_route_N[route_indices_experts_sorted_N[n]] = n``).
+
+    ``expert_ids_sort_dtype`` is an integer dtype that holds every expert id: it
+    sets the width of the sort keys, not the order.
+
+    Backward returns the gradient of ``x_TD``: ``grad_x_TD[t]`` sums
+    ``grad_routed_input_ND`` over the K rows of token t. The reference (the
+    gather's autograd formula, an accumulating ``index_put``) adds them to zero one
+    row at a time in ascending n, rounding to ``x_TD.dtype`` after each add (on
+    CUDA only for D > 32; for D <= 32 it sums in float32 and rounds once).
+
+    This is the contract of a ``moe_sort_routes_by_expert`` kernel override.
+    """
+    top_k = topk_expert_ids_TK.shape[1]
+    route_indices_experts_sorted_N = torch.argsort(
+        topk_expert_ids_TK.view(-1).to(expert_ids_sort_dtype), stable=True
+    )
+    routed_input_ND = x_TD[route_indices_experts_sorted_N // top_k]
+    return routed_input_ND, _inverse_permutation(route_indices_experts_sorted_N)
+
+
 @dataclass(frozen=True, kw_only=True)
 class LocalDispatchMetadata:
     """Metadata returned by LocalTokenDispatcher.dispatch() for use in combine()."""
@@ -143,18 +180,6 @@ class LocalTokenDispatcher(Module):
     def init_buffer(self) -> None:
         """Initialize backend communication buffers, if any."""
 
-    def _local_reorder(
-        self,
-        x_TD: torch.Tensor,
-        topk_expert_ids_TK: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Group tokens by expert and record the sorted row for each flat route."""
-        route_indices_experts_sorted_N = torch.argsort(
-            topk_expert_ids_TK.view(-1).to(self._expert_ids_sort_dtype), stable=True
-        )
-        routed_input_ND = x_TD[route_indices_experts_sorted_N // self.top_k]
-        return routed_input_ND, _inverse_permutation(route_indices_experts_sorted_N)
-
     def dispatch(
         self,
         x_TD: torch.Tensor,
@@ -178,7 +203,9 @@ class LocalTokenDispatcher(Module):
         """
         num_local_tokens_per_expert_E = routing_map_TE.sum(dim=0)
         # R = N (no EP all-to-all)
-        routed_input_RD, row_of_route_N = self._local_reorder(x_TD, topk_expert_ids_TK)
+        routed_input_RD, row_of_route_N = _sort_routes_by_expert(
+            x_TD, topk_expert_ids_TK, expert_ids_sort_dtype=self._expert_ids_sort_dtype
+        )
         metadata = LocalDispatchMetadata(
             topk_scores_TK=topk_scores_TK,
             row_of_route_N=row_of_route_N,
@@ -479,7 +506,9 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
         the splits come back as CPU tensors.
         """
         # (N, D) where N = T*K; the all-to-all below produces (R, D).
-        routed_input_ND, row_of_route_N = self._local_reorder(x_TD, topk_expert_ids_TK)
+        routed_input_ND, row_of_route_N = _sort_routes_by_expert(
+            x_TD, topk_expert_ids_TK, expert_ids_sort_dtype=self._expert_ids_sort_dtype
+        )
 
         with maybe_set_sparse_mesh():
             ep_group = spmd_mesh_group(MeshAxisName.EP)
@@ -725,7 +754,9 @@ class TorchAOTokenDispatcher(AllToAllTokenDispatcher):
         # num_local_tokens_per_expert_E is already the
         # full per-expert count.
         num_local_tokens_per_expert_E = routing_map_TE.sum(dim=0)
-        routed_input_ND, row_of_route_N = self._local_reorder(x_TD, topk_expert_ids_TK)
+        routed_input_ND, row_of_route_N = _sort_routes_by_expert(
+            x_TD, topk_expert_ids_TK, expert_ids_sort_dtype=self._expert_ids_sort_dtype
+        )
 
         input_shape = routed_input_ND.shape
         (
