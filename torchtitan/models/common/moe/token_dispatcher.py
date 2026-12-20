@@ -12,6 +12,7 @@ import torch
 import torch_remat as remat
 from torch.distributed._functional_collectives import all_to_all_single
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import maybe_set_sparse_mesh, spmd_mesh_group
 from torchtitan.models.base.module import Module
@@ -67,6 +68,7 @@ def _inverse_permutation(perm_R: torch.Tensor) -> torch.Tensor:
     return torch.empty_like(perm_R).scatter_(0, perm_R, positions_R)
 
 
+@kernel_override("moe_weighted_gather_sum")
 def _weighted_gather_sum(
     routed_output_ND: torch.Tensor,
     *,
@@ -74,7 +76,18 @@ def _weighted_gather_sum(
     row_of_route_N: torch.Tensor,
     output_dtype: torch.dtype,
 ) -> torch.Tensor:
-    """Restore router order and round once after summing each token's routes."""
+    """Restore router order and round once after summing each token's routes.
+
+    ``out_TD[t] = sum_k(routed_output_ND[row_of_route_N[t * K + k]] *
+    topk_scores_TK[t, k]).to(output_dtype)``, where ``routed_output_ND`` holds the
+    N = T * K expert outputs in expert-sorted order and ``row_of_route_N`` (a
+    permutation of ``range(N)``) gives the row of route ``t * K + k``. The products
+    and the sum over K are float32, rounded once to ``output_dtype``. Backward
+    returns the gradients of ``routed_output_ND`` and of ``topk_scores_TK`` (the
+    router's gradient).
+
+    This is the contract of a ``moe_weighted_gather_sum`` kernel override.
+    """
     rows_TKD = _PermuteRows.apply(routed_output_ND, row_of_route_N).unflatten(
         0, topk_scores_TK.shape
     )
