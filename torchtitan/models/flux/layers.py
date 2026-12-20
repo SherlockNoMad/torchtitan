@@ -226,6 +226,47 @@ class MLPEmbedder(Module):
         return self.out_layer(self.silu(self.in_layer(x)))
 
 
+@kernel_override("flux_qkv_split_qk_norm")
+def _split_qkv_and_qk_norm(
+    qkv: Tensor,
+    query_weight_K: Tensor,
+    key_weight_K: Tensor,
+    *,
+    num_heads: int,
+    query_eps: float | None,
+    key_eps: float | None,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Split the fused qkv projection into heads and RMS-normalize q and k.
+
+    Kernel contract:
+
+    - Inputs: ``qkv`` ``[B, L, 3 * H * K]`` (bf16 in mixed-precision training;
+      in the single-stream blocks a strided view of ``linear1``'s output),
+      channels ordered (q, k, v), then head, then K; ``query_weight_K`` and
+      ``key_weight_K`` ``[K]``; ``H = num_heads``.
+    - Outputs: ``q_BLHK``, ``k_BLHK``, ``v_BLHV``, each ``[B, L, H, K]`` in
+      ``qkv``'s dtype. ``v_BLHV`` is its channels of ``qkv`` (a view in eager;
+      a copy is allowed). ``q_BLHK`` is contiguous and equal to
+      ``torch.nn.functional.rms_norm(q, (K,), query_weight_K, query_eps)``
+      over K: statistics and normalization in float32, rounded once to the
+      ``qkv`` dtype; ``k_BLHK`` likewise with ``key_weight_K`` and ``key_eps``.
+    - Backward: the gradients of ``qkv`` and of both weights. The ``qkv``
+      gradient is contiguous, with the q and k gradients (RMSNorm backward in
+      float32 with the forward's ``rsqrt``, rounded once) and the incoming v
+      gradient in the q, k and v channels. Each weight gradient is the
+      float32 sum over B, L and H of the output gradient times the
+      normalized input, rounded once to the weight dtype.
+    """
+    q_BLHK, k_BLHK, v_BLHV = rearrange(
+        qkv, "B L (C H K) -> C B L H K", C=3, H=num_heads
+    )
+    q_BLHK = nn.functional.rms_norm(
+        q_BLHK, (q_BLHK.shape[-1],), query_weight_K, query_eps
+    )
+    k_BLHK = nn.functional.rms_norm(k_BLHK, (k_BLHK.shape[-1],), key_weight_K, key_eps)
+    return q_BLHK.to(v_BLHV), k_BLHK.to(v_BLHV), v_BLHV
+
+
 class QKNorm(Module):
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
@@ -237,10 +278,16 @@ class QKNorm(Module):
         self.query_norm = config.query_norm.build()
         self.key_norm = config.key_norm.build()
 
-    def forward(self, q: Tensor, k: Tensor, v: Tensor) -> tuple[Tensor, Tensor]:
-        q = self.query_norm(q)
-        k = self.key_norm(k)
-        return q.to(v), k.to(v)
+    def forward(self, qkv: Tensor, *, num_heads: int) -> tuple[Tensor, Tensor, Tensor]:
+        """Split ``qkv`` ``[B, L, 3 * H * K]`` into q, k, v heads; normalize q, k."""
+        return _split_qkv_and_qk_norm(
+            qkv,
+            self.query_norm.weight,
+            self.key_norm.weight,
+            num_heads=num_heads,
+            query_eps=self.query_norm.eps,
+            key_eps=self.key_norm.eps,
+        )
 
 
 class SelfAttention(Module):
@@ -266,9 +313,7 @@ class SelfAttention(Module):
     def forward(
         self, x: Tensor, pe: Tensor, *, attention_metadata: VarlenAttentionMetadata
     ) -> Tensor:
-        qkv = self.qkv(x)
-        q, k, v = rearrange(qkv, "B L (K H D) -> K B L H D", K=3, H=self.num_heads)
-        q, k = self.norm(q, k, v)
+        q, k, v = self.norm(self.qkv(x), num_heads=self.num_heads)
         q, k = apply_rope(q, k, pe)
         x = _varlen_attention(
             self.inner_attention, q, k, v, attention_metadata=attention_metadata
@@ -394,19 +439,13 @@ class DoubleStreamBlock(Module):
         img_modulated = self.img_norm1(img)
         img_modulated = (1 + img_mod1.scale) * img_modulated + img_mod1.shift
         img_qkv = self.img_attn.qkv(img_modulated)
-        img_q, img_k, img_v = rearrange(
-            img_qkv, "B L (K H D) -> K B L H D", K=3, H=self.num_heads
-        )
-        img_q, img_k = self.img_attn.norm(img_q, img_k, img_v)
+        img_q, img_k, img_v = self.img_attn.norm(img_qkv, num_heads=self.num_heads)
 
         # prepare txt for attention
         txt_modulated = self.txt_norm1(txt)
         txt_modulated = (1 + txt_mod1.scale) * txt_modulated + txt_mod1.shift
         txt_qkv = self.txt_attn.qkv(txt_modulated)
-        txt_q, txt_k, txt_v = rearrange(
-            txt_qkv, "B L (K H D) -> K B L H D", K=3, H=self.num_heads
-        )
-        txt_q, txt_k = self.txt_attn.norm(txt_q, txt_k, txt_v)
+        txt_q, txt_k, txt_v = self.txt_attn.norm(txt_qkv, num_heads=self.num_heads)
 
         # run actual attention
         q = _local_concat_text_image_attention_states(txt_q, img_q)
@@ -516,8 +555,7 @@ class SingleStreamBlock(Module):
             self.linear1(x_mod), [3 * self.hidden_size, self.mlp_hidden_dim], dim=-1
         )
 
-        q, k, v = rearrange(qkv, "B L (K H D) -> K B L H D", K=3, H=self.num_heads)
-        q, k = self.norm(q, k, v)
+        q, k, v = self.norm(qkv, num_heads=self.num_heads)
 
         # compute attention
         q, k = apply_rope(q, k, pe)
