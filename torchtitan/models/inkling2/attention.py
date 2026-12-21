@@ -197,6 +197,13 @@ def _clip(
     eager computes ``threshold / t`` as ``reciprocal(t) * threshold``.
     Backward returns the gradients of ``x`` and ``scale`` in their dtypes.
     """
+    if scale is not None:
+        # Mini's recurrent layers use their scales once per pass. Through a
+        # view, each call's scale gradient reaches the parameter on its own,
+        # as a kernel's does, and FSDP reduces it with that pass (adding the
+        # passes in its fp32 reduce dtype); without it, eager adds the passes'
+        # bf16 gradients on the unsharded parameter before one reduction.
+        scale = scale.view_as(scale)
     y = x.float() if scale is None else x.float() * scale.float()
     norm = torch.linalg.vector_norm(y, dim=-1, keepdim=True)
     return (y * (threshold / (norm + 1e-6)).clamp(max=1.0)).to(x.dtype)

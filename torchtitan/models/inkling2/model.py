@@ -122,6 +122,14 @@ def _mix_blocks(
     - Backward: the gradients of ``query``, ``partial_TD`` and every snapshot,
       in their dtypes.
     """
+    # Each snapshot, and an fp32 partial block, is read twice below (scores
+    # and output; RMSNorm's square and product). Entering through a view
+    # makes autograd add an input's two gradient terms to each other first,
+    # then to the input's gradients from outside the mix, as a fused backward
+    # (a kernel, or this region compiled) does; without it eager adds them to
+    # the outside gradients one by one, which rounds differently.
+    blocks = tuple(b.view_as(b) for b in blocks)
+    partial_TD = partial_TD.view_as(partial_TD)
     with torch.autocast(partial_TD.device.type, enabled=False):
         query_QD = query.reshape(-1, partial_TD.size(-1))
         states = [*blocks, _normalize(partial_TD, eps)]
@@ -154,6 +162,9 @@ def _message_gate_input(
     and rounded once to ``dtype``. Backward returns the gradients of ``x_TD``
     and ``message_TD`` in their dtypes.
     """
+    # _normalize reads each fp32 input twice: the views make autograd add the
+    # two gradient terms first, as in _mix_blocks.
+    x_TD, message_TD = x_TD.view_as(x_TD), message_TD.view_as(message_TD)
     return torch.cat((_normalize(x_TD, eps), _normalize(message_TD, eps)), -1).to(dtype)
 
 
