@@ -34,7 +34,11 @@ from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.decoder_sharding import token_id_placement
 from torchtitan.models.common.linear import maybe_gather_tp_input
 from torchtitan.models.qwen3_5.model import OffsetRMSNorm, Qwen35Attention
-from torchtitan.models.qwen3_5.rope import _mrope_cache_rows, MRoPE as Qwen35MRoPE
+from torchtitan.models.qwen3_5.rope import (
+    _mrope_cache_rows,
+    _rotate_leading_channels,
+    MRoPE as Qwen35MRoPE,
+)
 
 from torchtitan.tools.utils import has_cuda_capability
 
@@ -133,6 +137,21 @@ class MRoPE(Qwen35MRoPE):
             mrope_section=self._mrope_section,
         )
 
+    def partial_rope(
+        self,
+        query_THK: torch.Tensor,
+        key_THK: torch.Tensor,
+        positions: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Apply RoPE to the first ``dim`` channels of each head; keep the rest."""
+        return _qwen3_8_flash_next_partial_rope_region(
+            query_THK,
+            key_THK,
+            positions,
+            self.cache,
+            mrope_section=self._mrope_section,
+        )
+
     @staticmethod
     def apply_rotary_emb(
         query: torch.Tensor,
@@ -206,10 +225,36 @@ def _qwen3_8_flash_next_rope_region(
     return MRoPE.apply_rotary_emb(query, key, rope_cache, inverse=inverse)
 
 
-# Declared above the region, so an active kernel replaces it.
+# Declared above the region, so an active kernel replaces it. The partial_rope region
+# calls _qwen3_8_flash_next_rope_region instead: no kernel runs inside a still-compiled
+# region.
 _qwen3_8_flash_next_rope = kernel_override("qwen3_8_flash_next_rope")(
     _qwen3_8_flash_next_rope_region
 )
+
+
+# TODO: enable combo_kernels once Inductor checks its 51.2M-element limit at
+# runtime instead of the compile-time size hint (dynamic T regresses prefill).
+@local_compile("partial_rope", is_batch_invariant=True, is_bitwise=False)
+def _qwen3_8_flash_next_partial_rope_region(
+    query_THK: torch.Tensor,
+    key_THK: torch.Tensor,
+    positions: torch.Tensor | None,
+    cache: torch.Tensor,
+    *,
+    mrope_section: Sequence[int],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``Qwen35Attention._partial_rope`` for Flash Next's ``MRoPE``."""
+    # The rope region without the qwen3_8_flash_next_rope override: no kernel runs
+    # inside a still-compiled region.
+    return _rotate_leading_channels(
+        query_THK,
+        key_THK,
+        positions,
+        cache,
+        rope=_qwen3_8_flash_next_rope_region,
+        mrope_section=mrope_section,
+    )
 
 
 @local_compile("indexer_scores", is_batch_invariant=True, is_bitwise=False)

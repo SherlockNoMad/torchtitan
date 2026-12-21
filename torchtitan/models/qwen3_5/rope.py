@@ -4,11 +4,12 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
 import torch
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.models.common.rope import (
     _cos_sin_cache_rows,
@@ -21,8 +22,8 @@ class MRoPE(CosSinRoPE):
     """Multi-dimensional RoPE for Qwen3.5 temporal/height/width positions.
 
     Standard per-layer RoPE: each full-attention layer owns an ``MRoPE`` and
-    applies it through ``forward``, which rotates as ``CosSinRoPE`` does.
-    Only the cache rows differ (``_reshape_cache``): for
+    applies it through ``partial_rope`` (or ``forward``), which rotate as
+    ``CosSinRoPE`` does. Only the cache rows differ (``_reshape_cache``): for
     2D ``(num_tokens, 3)`` MRoPE positions it builds an interleaved cos/sin
     cache; for 1D ``(num_tokens,)`` text
     positions it falls back to the plain ``CosSinRoPE`` per-token lookup.
@@ -71,6 +72,18 @@ class MRoPE(CosSinRoPE):
             self.cache,
             inverse=inverse,
             mrope_section=self._mrope_section,
+        )
+
+    def partial_rope(
+        self,
+        xq_THK: torch.Tensor,
+        xk_THK: torch.Tensor,
+        positions: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Apply RoPE to the first ``dim`` channels of each head; keep the rest."""
+        # Subclasses with their own rotation override partial_rope too.
+        return _partial_rope(
+            xq_THK, xk_THK, positions, self.cache, mrope_section=self._mrope_section
         )
 
     def _reshape_cache(
@@ -172,3 +185,74 @@ def _mrope(
     rope_cache = _mrope_cache_rows(cache, query, positions, mrope_section)
     return CosSinRoPE.apply_rotary_emb(query, key, rope_cache, inverse=inverse)
 
+
+def _rotate_leading_channels(
+    xq_THK: torch.Tensor,
+    xk_THK: torch.Tensor,
+    positions: torch.Tensor | None,
+    cache: torch.Tensor,
+    *,
+    rope: Callable[..., torch.Tensor | tuple[torch.Tensor, torch.Tensor]],
+    mrope_section: Sequence[int],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rotate the first ``R = cache.shape[-1] // 2`` channels of each head with ``rope``."""
+    rotary_dim = cache.shape[-1] // 2
+    xq_THR, xq_THP = (
+        xq_THK[..., :rotary_dim],
+        xq_THK[..., rotary_dim:],
+    )
+    xk_THR, xk_THP = (
+        xk_THK[..., :rotary_dim],
+        xk_THK[..., rotary_dim:],
+    )
+    xq_THR, xk_THR = rope(xq_THR, xk_THR, positions, cache, mrope_section=mrope_section)
+    xq_THK = torch.cat([xq_THR, xq_THP], dim=-1)
+    xk_THK = torch.cat([xk_THR, xk_THP], dim=-1)
+    return xq_THK, xk_THK
+
+
+# TODO: enable combo_kernels once Inductor checks its 51.2M-element limit at
+# runtime instead of the compile-time size hint (dynamic T regresses prefill).
+@kernel_override("partial_rope")
+@local_compile("partial_rope", is_batch_invariant=True, is_bitwise=False)
+def _partial_rope(
+    xq_THK: torch.Tensor,
+    xk_THK: torch.Tensor,
+    positions: torch.Tensor | None,
+    cache: torch.Tensor,
+    *,
+    mrope_section: Sequence[int],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rotate the first ``R`` channels of each query and key head with ``MRoPE``.
+
+    ``Qwen35Attention._partial_rope`` for Qwen3.5's ``MRoPE``.
+
+    Kernel contract (``partial_rope``), with ``K`` the head dim and ``R`` the
+    rotary width (``cache.shape[-1] // 2``, the attention's ``rotary_dim``):
+
+    - ``xq_THK``: ``[T, H, K]`` and ``xk_THK``: ``[T, H_kv, K]`` (bf16 in
+      training), rank-local heads.
+    - ``positions``: int64 ``[T]`` text positions, int64 ``[T, 3]``
+      (temporal, height, width) positions, or ``None`` for ``0 .. T-1``.
+    - ``cache``: float32 ``[max_context_length, 2 * R]``, each position's
+      ``cos`` then ``sin`` (each frequency twice); it does not require grad.
+    - ``mrope_section``: how many of the ``R / 2`` frequencies follow each of
+      the temporal, height and width positions.
+    - Each token's ``cos``, ``sin`` row is the cache row at its position;
+      with ``[T, 3]`` positions, the row at the temporal position with the
+      interleaved height and width columns taken from the rows at those
+      positions.
+    - Channels ``[R, K)`` are copied. Channels ``[0, R)`` of each head become
+      ``x * cos + rotate_half(x) * sin`` with ``x`` upcast to float32 and
+      ``rotate_half(x) = cat(-x[..., R/2:], x[..., :R/2])``, cast once to the
+      input dtype; eager rounds both products to float32 before the add.
+    - Returns the contiguous ``(xq_THK, xk_THK)`` in the input dtypes.
+    - Backward: copied channels pass the output gradient through; rotated
+      channels get ``g * cos + rotate_half_t(g * sin)`` with ``g`` the output
+      gradient in float32 and ``rotate_half_t(y) = cat(y[..., R/2:],
+      -y[..., :R/2])``, cast once to the input dtype. ``cache`` and
+      ``positions`` get no gradient.
+    """
+    return _rotate_leading_channels(
+        xq_THK, xk_THK, positions, cache, rope=_mrope, mrope_section=mrope_section
+    )
