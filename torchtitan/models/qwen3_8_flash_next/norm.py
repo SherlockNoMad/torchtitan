@@ -113,8 +113,9 @@ class InputDtypeGatedRMSNorm(GatedRMSNorm):
         pass
 
     def forward(self, input: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-        # Exact type: a subclass may compute another activation.
-        if type(self.activation_fn) is Sigmoid:
+        # Exact types: a subclass of this norm (one that overrides only
+        # _gated_rmsnorm) or of the activation may compute something else.
+        if type(self) is InputDtypeGatedRMSNorm and type(self.activation_fn) is Sigmoid:
             return _input_dtype_sigmoid_gated_rmsnorm(
                 input, gate, self.weight, eps=self.eps
             )

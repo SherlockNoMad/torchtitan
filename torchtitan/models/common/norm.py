@@ -111,11 +111,13 @@ class GatedRMSNorm(Module):
         input: torch.Tensor,
         gate: torch.Tensor,
     ) -> torch.Tensor:
-        # Exact types: a subclass may compute another activation.
-        if type(self.activation_fn) is Sigmoid:
-            return _sigmoid_gated_rmsnorm(input, gate, self.weight, eps=self.eps)
-        if type(self.activation_fn) is SiLU:
-            return _silu_gated_rmsnorm(input, gate, self.weight, eps=self.eps)
+        # Exact types: a subclass of this norm (one that overrides only
+        # _gated_rmsnorm) or of the activation may compute something else.
+        if type(self) is GatedRMSNorm:
+            if type(self.activation_fn) is Sigmoid:
+                return _sigmoid_gated_rmsnorm(input, gate, self.weight, eps=self.eps)
+            if type(self.activation_fn) is SiLU:
+                return _silu_gated_rmsnorm(input, gate, self.weight, eps=self.eps)
         return self._gated_rmsnorm(input, gate)
 
     @local_compile("gated_rmsnorm", is_batch_invariant=False, is_bitwise=False)
