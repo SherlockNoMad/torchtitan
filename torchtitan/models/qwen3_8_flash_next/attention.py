@@ -144,7 +144,7 @@ class MRoPE(Qwen35MRoPE):
         positions: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Apply RoPE to the first ``dim`` channels of each head; keep the rest."""
-        return _qwen3_8_flash_next_partial_rope_region(
+        return _qwen3_8_flash_next_partial_rope(
             query_THK,
             key_THK,
             positions,
@@ -235,8 +235,9 @@ _qwen3_8_flash_next_rope = kernel_override("qwen3_8_flash_next_rope")(
 
 # TODO: enable combo_kernels once Inductor checks its 51.2M-element limit at
 # runtime instead of the compile-time size hint (dynamic T regresses prefill).
+@kernel_override("qwen3_8_flash_next_partial_rope")
 @local_compile("partial_rope", is_batch_invariant=True, is_bitwise=False)
-def _qwen3_8_flash_next_partial_rope_region(
+def _qwen3_8_flash_next_partial_rope(
     query_THK: torch.Tensor,
     key_THK: torch.Tensor,
     positions: torch.Tensor | None,
@@ -244,9 +245,28 @@ def _qwen3_8_flash_next_partial_rope_region(
     *,
     mrope_section: Sequence[int],
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """``Qwen35Attention._partial_rope`` for Flash Next's ``MRoPE``."""
-    # The rope region without the qwen3_8_flash_next_rope override: no kernel runs
-    # inside a still-compiled region.
+    """Rotate the first ``F`` channels of each query and key head with ``MRoPE``.
+
+    ``Qwen35Attention._partial_rope`` for Flash Next's ``MRoPE``: Qwen3.5's
+    partial RoPE (``partial_rope``) with the rotation of
+    ``_qwen3_8_flash_next_rope``.
+
+    Kernel contract (``qwen3_8_flash_next_partial_rope``), with ``K`` the head
+    dim and ``F`` the rotary width (``cache.shape[-1] // 2``, the attention's
+    ``rotary_dim``):
+
+    - ``query_THK``: ``[T, H, K]`` and ``key_THK``: ``[T, H_kv, K]`` (bf16 in
+      training), rank-local heads.
+    - ``positions``, ``cache``, ``mrope_section``: as
+      ``_qwen3_8_flash_next_rope``.
+    - Channels ``[F, K)`` are copied; channels ``[0, F)`` of each head are
+      rotated as ``_qwen3_8_flash_next_rope`` does, in the input dtype.
+    - Returns the contiguous ``(query_THK, key_THK)`` in the input dtypes.
+    - Backward: copied channels pass the output gradient through; rotated
+      channels get the backward of ``_qwen3_8_flash_next_rope``. ``cache``
+      and ``positions`` get no gradient.
+    """
+    # The rope region without the qwen3_8_flash_next_rope override, which this one covers.
     return _rotate_leading_channels(
         query_THK,
         key_THK,
