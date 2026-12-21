@@ -24,7 +24,7 @@ from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.models.base.module import Module
 from torchtitan.models.common import Conv1d, Linear
 
-from .norm import GroupedOffsetRMSNorm
+from .norm import _grouped_offset_rmsnorm_region, GroupedOffsetRMSNorm
 from .row_sharded_embedding import row_sharded_embedding, RowShardedEmbeddingMetadata
 
 # T = packed tokens, N = hash heads, E = embedding dimension,
@@ -346,6 +346,67 @@ class NGramEmbedding(Module):
         return embedding_TNE.flatten(-2)
 
 
+def _gate_score(key_TSD: torch.Tensor, query_TSD: torch.Tensor) -> torch.Tensor:
+    return (key_TSD * query_TSD).sum(-1) * key_TSD.shape[-1] ** -0.5
+
+
+def _gated_values(score_TS: torch.Tensor, value_TD: torch.Tensor) -> torch.Tensor:
+    score_TS = score_TS.abs().clamp_min(1e-6).sqrt() * score_TS.sign()
+    return (score_TS.sigmoid().unsqueeze(-1) * value_TD.unsqueeze(-2)).flatten(-2)
+
+
+@kernel_override("ple_gate")
+@local_compile("ple_gate", is_batch_invariant=False, is_bitwise=False)
+def _ple_gate(
+    key_TC: torch.Tensor,
+    x_TC: torch.Tensor,
+    value_TD: torch.Tensor,
+    norm_key_weight_C: torch.Tensor,
+    norm_query_weight_C: torch.Tensor,
+    norm_conv_weight_C: torch.Tensor,
+    *,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gate the lexical value into each stream by a key-query score, and normalize.
+
+    The three norms run the ``offset_rmsnorm`` region without the
+    ``grouped_offset_rmsnorm`` override (no kernel runs inside a still-compiled
+    region), so that region still covers them when this one runs eagerly.
+
+    Kernel contract (D = ``value_TD.shape[-1]``, S = C / D streams):
+
+    - Inputs: ``key_TC`` ``[T, C]``, the key projection of the n-gram
+      embedding; ``x_TC`` ``[T, C]``, the residual streams; ``value_TD``
+      ``[T, D]``, the value projection; all in one dtype, bf16 in
+      mixed-precision training. ``norm_key_weight_C``,
+      ``norm_query_weight_C`` and ``norm_conv_weight_C`` ``[C]``, the weights
+      of ``PLELayer``'s three grouped norms, bf16 under FSDP mixed precision;
+      ``eps``, their shared eps.
+    - Outputs: ``(gated_TC, normed_TC)``, both ``[T, C]`` in the input dtype.
+      With ``norm(y, w)`` the grouped offset RMSNorm over groups of D (see
+      ``_grouped_offset_rmsnorm``), unflattened to ``[T, S, D]``, in the
+      input dtype: ``score_TS = sum_D(norm(key_TC, norm_key_weight_C) *
+      norm(x_TC, norm_query_weight_C)) * D**-0.5``, then ``score_TS =
+      sqrt(max(|score_TS|, 1e-6)) * sign(score_TS)``, ``gated_TC =
+      sigmoid(score_TS)[:, :, None] * value_TD[:, None, :]`` flattened over
+      (S, D), and ``normed_TC = norm(gated_TC, norm_conv_weight_C)``.
+    - Backward: the gradients of the six tensors in their dtypes, autograd's
+      of the ops above; each weight's gradient sums over T in float32.
+    """
+    dim = value_TD.shape[-1]
+    num_streams = key_TC.shape[-1] // dim
+    key_TSD = _grouped_offset_rmsnorm_region(
+        key_TC, norm_key_weight_C, group_size=dim, eps=eps
+    ).unflatten(-1, (num_streams, dim))
+    query_TSD = _grouped_offset_rmsnorm_region(
+        x_TC, norm_query_weight_C, group_size=dim, eps=eps
+    ).unflatten(-1, (num_streams, dim))
+    gated_TC = _gated_values(_gate_score(key_TSD, query_TSD), value_TD)
+    return gated_TC, _grouped_offset_rmsnorm_region(
+        gated_TC, norm_conv_weight_C, group_size=dim, eps=eps
+    )
+
+
 def _conv_shifts(kernel_size: int, dilation: int) -> list[int]:
     """Each PLE convolution tap's distance back, in tokens, oldest tap first."""
     return [(kernel_size - 1 - tap) * dilation for tap in range(kernel_size)]
@@ -458,24 +519,42 @@ class PLELayer(Module):
             normed_TC = normed_TC * (~padding_mask_T).unsqueeze(-1)
         return self._conv(gated_TC, normed_TC, document_positions_T)
 
-    @local_compile("ple_gate", is_batch_invariant=False, is_bitwise=False)
     def gate(
         self, key_TC: torch.Tensor, x_TC: torch.Tensor, value_TD: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.gate_apply(self.gate_score(key_TC, x_TC), value_TD)
+        norms = (self.norm_key, self.norm_query, self.norm_conv)
+        eps = self.norm_key.eps
+        # _ple_gate runs GroupedOffsetRMSNorm's ops over groups of D with one eps.
+        if any(
+            type(norm) is not GroupedOffsetRMSNorm
+            or norm.group_size != self.dim
+            or norm.eps != eps
+            for norm in norms
+        ):
+            raise ValueError(
+                "PLELayer's norm_key, norm_query and norm_conv must be "
+                f"GroupedOffsetRMSNorm with group_size {self.dim} and one eps; got "
+                f"{[(type(n).__name__, n.group_size, n.eps) for n in norms]}"
+            )
+        return _ple_gate(
+            key_TC,
+            x_TC,
+            value_TD,
+            self.norm_key.weight,
+            self.norm_query.weight,
+            self.norm_conv.weight,
+            eps=eps,
+        )
 
     def gate_score(self, key_TC: torch.Tensor, x_TC: torch.Tensor) -> torch.Tensor:
         key_TSD = self.norm_key(key_TC).unflatten(-1, (self.num_streams, self.dim))
         query_TSD = self.norm_query(x_TC).unflatten(-1, (self.num_streams, self.dim))
-        return (key_TSD * query_TSD).sum(-1) * self.dim**-0.5
+        return _gate_score(key_TSD, query_TSD)
 
     def gate_apply(
         self, score_TS: torch.Tensor, value_TD: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        score_TS = score_TS.abs().clamp_min(1e-6).sqrt() * score_TS.sign()
-        gated_TC = (score_TS.sigmoid().unsqueeze(-1) * value_TD.unsqueeze(-2)).flatten(
-            -2
-        )
+        gated_TC = _gated_values(score_TS, value_TD)
         return gated_TC, self.norm_conv(gated_TC)
 
     def _conv(

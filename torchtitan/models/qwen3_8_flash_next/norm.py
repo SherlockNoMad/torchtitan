@@ -21,10 +21,26 @@ from torchtitan.models.qwen3_5.model import OffsetRMSNorm
 # V = value head dimension.
 
 
-@kernel_override("grouped_offset_rmsnorm")
 @local_compile(
     "offset_rmsnorm", is_batch_invariant=False, is_bitwise=False, recompile_limit=16
 )
+def _grouped_offset_rmsnorm_region(
+    x_TC: torch.Tensor, weight_C: torch.Tensor, *, group_size: int, eps: float
+) -> torch.Tensor:
+    """The ``offset_rmsnorm`` region: ``_grouped_offset_rmsnorm`` without its override.
+
+    ``embedding._ple_gate``, the ``ple_gate`` region, runs it too, so the
+    region still covers ``PLELayer``'s norms when ``ple_gate`` runs eagerly.
+    """
+    # Unflatten before casting to fp32: with the cast first, Inductor fuses the
+    # backward into one 2D reduction over S * D (1.5x slower static T, 4.8x
+    # slower dynamic T at group_size=2560 on GB300).
+    x_TSD = x_TC.unflatten(-1, (-1, group_size)).float()
+    normed_TSD = F.rms_norm(x_TSD, (group_size,), None, eps)
+    return (normed_TSD.flatten(-2) * (1 + weight_C.float())).to(x_TC.dtype)
+
+
+@kernel_override("grouped_offset_rmsnorm")
 def _grouped_offset_rmsnorm(
     x_TC: torch.Tensor, weight_C: torch.Tensor, *, group_size: int, eps: float
 ) -> torch.Tensor:
@@ -42,12 +58,9 @@ def _grouped_offset_rmsnorm(
       autograd's of the float32 ops above; the weight gradient sums over T in
       float32.
     """
-    # Unflatten before casting to fp32: with the cast first, Inductor fuses the
-    # backward into one 2D reduction over S * D (1.5x slower static T, 4.8x
-    # slower dynamic T at group_size=2560 on GB300).
-    x_TSD = x_TC.unflatten(-1, (-1, group_size)).float()
-    normed_TSD = F.rms_norm(x_TSD, (group_size,), None, eps)
-    return (normed_TSD.flatten(-2) * (1 + weight_C.float())).to(x_TC.dtype)
+    return _grouped_offset_rmsnorm_region(
+        x_TC, weight_C, group_size=group_size, eps=eps
+    )
 
 
 class GroupedOffsetRMSNorm(OffsetRMSNorm):
