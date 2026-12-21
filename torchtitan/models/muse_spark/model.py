@@ -475,8 +475,11 @@ def _rms_norm(
     *,
     gain_center: float,
     eps: float,
+    normalized_shape: tuple[int, ...] | None = None,
 ) -> torch.Tensor:
     input_dtype = x_TD.dtype
+    if normalized_shape is None:
+        normalized_shape = (x_TD.shape[-1],)
     effective_weight_D = None
     if weight_D is not None:
         effective_weight_D = _gain_centered_weight(
@@ -485,7 +488,7 @@ def _rms_norm(
         # F.rms_norm runs one fused kernel only when weight and input dtypes match.
         # Without the cast, the fp32 stream and a bf16 weight run ~20 small kernels.
         effective_weight_D = effective_weight_D.to(input_dtype)
-    output_TD = F.rms_norm(x_TD, (x_TD.shape[-1],), effective_weight_D, eps)
+    output_TD = F.rms_norm(x_TD, normalized_shape, effective_weight_D, eps)
     return output_TD.to(input_dtype)
 
 
@@ -533,11 +536,14 @@ def _input_scaled_rms_norm(
     *,
     gain_center: float,
     eps: float,
+    normalized_shape: tuple[int, ...] | None = None,
 ) -> torch.Tensor:
     input_dtype = x_TD.dtype
+    if normalized_shape is None:
+        normalized_shape = (x_TD.shape[-1],)
     if weight_D is not None:
         x_TD = _gain_centered_weight(weight_D, gain_center, gain_center_tensor) * x_TD
-    output_TD = F.rms_norm(x_TD, (x_TD.shape[-1],), None, eps)
+    output_TD = F.rms_norm(x_TD, normalized_shape, None, eps)
     return output_TD.to(input_dtype)
 
 
@@ -578,6 +584,16 @@ def _muse_spark_input_scaled_rmsnorm(
     )
 
 
+def _mark_norm_dim_static(x_TD: torch.Tensor) -> None:
+    """Compile the norm regions with a static normalized dim, one graph per width.
+
+    They used to read the module's constant ``normalized_shape``. Reading
+    ``x_TD.shape[-1]`` instead, a weightless norm's D turns symbolic once the
+    region sees a second width (a weight's static shape pins it otherwise).
+    """
+    torch._dynamo.mark_static(x_TD, x_TD.dim() - 1)
+
+
 class MuseSparkRMSNorm(RMSNorm):
     @dataclass(kw_only=True, slots=True)
     class Config(RMSNorm.Config):
@@ -599,7 +615,9 @@ class MuseSparkRMSNorm(RMSNorm):
                 self._gain_center_tensor,
                 gain_center=self.gain_center,
                 eps=self.eps,
+                normalized_shape=self.normalized_shape,
             )
+        _mark_norm_dim_static(input)
         return _muse_spark_rmsnorm(
             input, self.weight, gain_center=self.gain_center, eps=self.eps
         )
@@ -620,7 +638,9 @@ class MuseSparkRMSNormWithInputScale(MuseSparkRMSNorm):
                 self._gain_center_tensor,
                 gain_center=self.gain_center,
                 eps=self.eps,
+                normalized_shape=self.normalized_shape,
             )
+        _mark_norm_dim_static(input)
         return _muse_spark_input_scaled_rmsnorm(
             input, self.weight, gain_center=self.gain_center, eps=self.eps
         )
