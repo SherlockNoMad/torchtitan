@@ -258,13 +258,14 @@ class MuseSparkAttention(GQAttention):
 
         Every flavor's q/k norms are weightless RMSNorms over each head and its
         RoPE a ``ComplexRoPE`` or none: those run ``_attention_qk``. Other
-        norms and RoPEs run the modules (``_prepare_with_modules``).
+        norms (including RMSNorm subclasses, such as a precision override's)
+        and RoPEs run the modules (``_prepare_with_modules``).
         """
         q_norm, k_norm, rope = self.q_norm, self.k_norm, self.rope
         head_dim = self.qkv_linear.head_dim
         if (
-            q_norm is not None
-            and k_norm is not None
+            type(q_norm) is RMSNorm
+            and type(k_norm) is RMSNorm
             and q_norm.weight is None
             and k_norm.weight is None
             and q_norm.normalized_shape == k_norm.normalized_shape == (head_dim,)
@@ -424,13 +425,42 @@ class MuseSparkAttention(GQAttention):
         output_TNH: torch.Tensor,
         output_gate_TO: torch.Tensor | None,
     ) -> torch.Tensor:
-        """Flatten the heads, applying the per-head output norm and sigmoid gate."""
-        # Every flavor's output norm is a weightless RMSNorm over each head.
-        if self.output_norm is None or self.output_norm.weight is not None:
-            raise ValueError("MuseSparkAttention needs a weightless output_norm.")
-        return _flatten_attention_output(
-            output_TNH, output_gate_TO, norm_eps=self.output_norm.eps
-        )
+        """Flatten the heads, applying the per-head output norm and sigmoid gate.
+
+        Every flavor's output norm is a weightless RMSNorm over each head: it
+        runs ``_flatten_attention_output``. Other norms (including RMSNorm
+        subclasses) run the module (``_flatten_with_modules``).
+        """
+        norm = self.output_norm
+        if norm is None:
+            raise ValueError("MuseSparkAttention needs an output_norm.")
+        if (
+            type(norm) is RMSNorm
+            and norm.weight is None
+            and norm.eps is not None
+            and norm.normalized_shape == (output_TNH.shape[-1],)
+        ):
+            return _flatten_attention_output(
+                output_TNH, output_gate_TO, norm_eps=norm.eps
+            )
+        return self._flatten_with_modules(output_TNH, output_gate_TO)
+
+    @local_compile(
+        "muse_spark_attention_output", is_batch_invariant=False, is_bitwise=False
+    )
+    def _flatten_with_modules(
+        self,
+        output_TNH: torch.Tensor,
+        output_gate_TO: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """``_flatten_attention_output`` with any output norm, run as its module."""
+        output_TNH = output_TNH.contiguous()
+        if self.output_norm is not None:
+            output_TNH = self.output_norm(output_TNH)
+        output_TO = output_TNH.reshape(output_TNH.shape[0], -1)
+        if output_gate_TO is not None:
+            output_TO = output_TO * torch.sigmoid(output_gate_TO)
+        return output_TO
 
 
 def _gain_center_tensor(gain_center: float) -> torch.Tensor:
