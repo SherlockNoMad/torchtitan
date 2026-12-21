@@ -141,6 +141,7 @@ class MRoPE(Qwen35MRoPE):
         return query_THF if key is None else (query_THF, rotate(key))
 
 
+@kernel_override("qsa_selected_block_scores")
 @local_compile("indexer_scores", is_batch_invariant=True, is_bitwise=False)
 def _selected_block_scores(query_QHK, key_GK, blocks_QB, *, scale):
     """Indexer logits of the selected blocks; -inf marks unused slots.
@@ -149,6 +150,22 @@ def _selected_block_scores(query_QHK, key_GK, blocks_QB, *, scale):
     backward into a scatter-add into key_GK, about 30x slower at T=4096.
     Compiled, the fp32 Q x H x G scores are not written back for the ReLU,
     head sum and gather.
+
+    Kernel contract (Q = queries of one chunk, H = indexer heads, K = indexer
+    head dim, G = candidate blocks, the chunk's window of them when it is
+    smaller, B = selected blocks per query):
+
+    - Inputs: ``query_QHK`` ``[Q, H, K]`` and ``key_GK`` ``[G, K]`` in
+      float32 (cast by the caller; ``query_QHK`` is a row slice of the
+      layer's queries); ``blocks_QB`` int64 ``[Q, B]``, each query's selected
+      block rows of ``key_GK`` in ascending order, then -1; ``scale``, the
+      score scale ``1 / sqrt(K)``.
+    - Output: float32 ``[Q, B]``: ``scores_QG = sum_h relu(query_QHK[:, h] @
+      key_GK.T) * scale`` gathered at ``blocks_QB``, -inf where
+      ``blocks_QB < 0``.
+    - Backward: the gradients of ``query_QHK`` and ``key_GK`` in float32;
+      ``blocks_QB`` takes none. The caller checkpoints each chunk, so the
+      forward runs again during backward.
     """
     scores_QHG = torch.einsum("qhk,gk->qhg", query_QHK, key_GK)
     scores_QG = scores_QHG.relu().sum(1) * scale
@@ -527,8 +544,24 @@ class QSAIndexerLoss(AuxLoss):
         pass
 
     @staticmethod
+    @kernel_override("qsa_block_kl")
     @local_compile("indexer_loss", is_batch_invariant=False, is_bitwise=False)
     def block_kl(scores_QB: torch.Tensor, teacher_QB: torch.Tensor) -> torch.Tensor:
+        """KL(teacher || indexer) over the selected blocks, summed over tokens.
+
+        Kernel contract (Q = tokens, B = selected blocks per token):
+
+        - Inputs: ``scores_QB`` float32 ``[Q, B]``, the indexer's
+          selected-block scores, -inf in unused slots; ``teacher_QB`` float32
+          ``[Q, B]``, the block-pooled attention target, no gradient.
+        - Output: a float32 scalar. With ``valid = scores_QB != -inf``:
+          ``log_q = log_softmax(scores_QB)`` with unused slots at the float32
+          minimum, ``t = teacher_QB * valid`` divided by its row sum clamped
+          at 1e-30, and ``sum(xlogy(t, t) - t * log_q)``. A NaN score
+          propagates.
+        - Backward: the gradient of ``scores_QB`` only; ``teacher_QB`` is
+          detached.
+        """
         # -inf marks unused slots; a NaN score propagates instead of dropping out.
         valid_QB = scores_QB != -torch.inf
         log_probs_QB = F.log_softmax(

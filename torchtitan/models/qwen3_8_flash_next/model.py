@@ -16,6 +16,7 @@ import torch_remat as remat
 
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile, LocalCompileConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.distributed.spmd_types import (
@@ -77,23 +78,57 @@ class GatedResidual(Module):
         )
 
     @staticmethod
+    @kernel_override("gated_residual_mix_activation")
     @local_compile("gated_residual", is_batch_invariant=True, is_bitwise=False)
     def mix_activation(down_TR: torch.Tensor, num_streams: int) -> torch.Tensor:
-        """SiLU of the down projection scaled by ``1 / num_streams``."""
+        """SiLU of the down projection scaled by ``1 / num_streams``.
+
+        Kernel contract (R = mixing rank):
+
+        - Inputs: ``down_TR`` ``[T, R]``, the ``input_mix_weight_down``
+          output, bf16 in mixed-precision training; ``num_streams`` S.
+        - Output: ``silu(down_TR / num_streams)`` ``[T, R]`` in
+          ``down_TR.dtype``, the quotient and the SiLU each rounded to it.
+        - Backward: the gradient of ``down_TR`` in its dtype.
+        """
         return F.silu(down_TR / num_streams)
 
     @staticmethod
+    @kernel_override("gated_residual_write_gates")
     @local_compile("gated_residual", is_batch_invariant=True, is_bitwise=False)
     def write_gates(inject_TS: torch.Tensor, num_streams: int) -> torch.Tensor:
-        """Per-stream write gates in (0, 2)."""
+        """Per-stream write gates in (0, 2).
+
+        Kernel contract (S = num_streams):
+
+        - Inputs: ``inject_TS`` ``[T, S]``, the ``block_inject_weight``
+          output, bf16 in mixed-precision training; ``num_streams`` S.
+        - Output: ``2 * sigmoid(inject_TS / num_streams)`` ``[T, S]`` in
+          ``inject_TS.dtype``, each op rounded to it.
+        - Backward: the gradient of ``inject_TS`` in its dtype.
+        """
         return 2 * (inject_TS / num_streams).sigmoid()
 
     @staticmethod
+    @kernel_override("gated_residual_read_streams")
     @local_compile("gated_residual", is_batch_invariant=True, is_bitwise=False)
     def read_streams(
         read_logits_TC: torch.Tensor, x_norm_TC: torch.Tensor, num_streams: int
     ) -> torch.Tensor:
-        """Average the streams weighted by their sigmoid read gates."""
+        """Average the streams weighted by their sigmoid read gates.
+
+        Kernel contract (S = num_streams, C = S * D):
+
+        - Inputs: ``read_logits_TC`` ``[T, C]``, the ``input_mix_weight_up``
+          output, and ``x_norm_TC`` ``[T, C]``, the normalized streams side by
+          side, in one dtype, bf16 in mixed-precision training;
+          ``num_streams`` S.
+        - Output: ``mean_S(sigmoid(read_logits_TSD) * x_norm_TSD)`` ``[T, D]``
+          in the input dtype: the sigmoid and the product rounded to it, the
+          mean accumulated in float32 and rounded once.
+        - Backward: the gradients of ``read_logits_TC`` and ``x_norm_TC`` in
+          their dtype.
+        """
         read_TSD = read_logits_TC.sigmoid().unflatten(-1, (num_streams, -1))
         return (read_TSD * x_norm_TC.unflatten(-1, (num_streams, -1))).mean(-2)
 
@@ -139,11 +174,28 @@ class Qwen38FlashNextBlock(TransformerBlock):
         self.ple = config.ple.build() if config.ple is not None else None
 
     @staticmethod
+    @kernel_override("gated_residual_add_residuals")
     @local_compile("gated_residual", is_batch_invariant=True, is_bitwise=False)
     def add_residuals(
         update_TD: torch.Tensor, residual_TC: torch.Tensor, write_TS: torch.Tensor
     ) -> torch.Tensor:
-        """Write the update to every stream, scaled by its write gate."""
+        """Write the update to every stream, scaled by its write gate.
+
+        Kernel contract (S = residual streams, C = S * D):
+
+        - Inputs: ``update_TD`` ``[T, D]`` (the attention or MoE output),
+          ``residual_TC`` ``[T, C]`` (the streams side by side) and
+          ``write_TS`` ``[T, S]`` (``GatedResidual.write_gates``), in one
+          dtype, bf16 in mixed-precision training.
+        - Output: ``residual_TSD + write_TS * update_TD`` flattened to
+          ``[T, C]`` in the input dtype, the product rounded to it before the
+          sum.
+        - Backward: the gradients of all three inputs in their dtype. With
+          ``g`` the output gradient: ``grad_residual = g``,
+          ``grad_update = sum_S(g * write)`` and ``grad_write =
+          sum_D(g * update)``, each product rounded to the dtype and each sum
+          accumulated in float32 and rounded once.
+        """
         update_TSD = update_TD.unsqueeze(-2) * write_TS.unsqueeze(-1)
         return residual_TC + update_TSD.flatten(-2)
 

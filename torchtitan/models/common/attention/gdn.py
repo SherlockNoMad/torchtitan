@@ -20,6 +20,7 @@ import torch_remat as remat
 from torch import nn
 
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.models.base.module import Module
 
@@ -288,12 +289,29 @@ def _split_in_proj_no_grad(
         spmd.PartitionSpec(("dp", "cp"), "tp", None),  # gate_THV
     ),
 )
+@kernel_override("gdn_split_in_proj")
 def _split_in_proj(
     projected_TC: torch.Tensor,
     split_sizes: list[int],
     value_head_dim: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Run ``_split_grouped_in_proj`` compiled for training if a backward will run."""
+    """Run ``_split_grouped_in_proj`` compiled for training if a backward will run.
+
+    Kernel contract (G = local key heads, K = key head dim, R = value heads per
+    key head, E = R * V, H = G * R local value heads, V = value_head_dim). Runs
+    inside the ``spmd.local_map`` region, so a kernel replaces both compiled
+    splits and receives rank-local tensors; TP shards whole key heads:
+
+    - Inputs: ``projected_TC`` ``[T, G * (2 * K + 2 * E + 2 * R)]``,
+      ``GDN.in_proj``'s output, bf16 in mixed-precision training, rows grouped
+      by key head as ``[q K | k K | v E | z E | a R | b R]``;
+      ``split_sizes`` ``[K, K, E, E, R, R]``; ``value_head_dim`` V.
+    - Outputs: contiguous copies in the input dtype: ``mixed_qkv_TC``
+      ``[T, 2 * G * K + H * V]`` as ``[q of every key head | k ... | v ...]``,
+      ``a_TH`` and ``b_TH`` ``[T, H]``, and ``gate_THV`` (z) ``[T, H, V]``.
+    - Backward: the gradient of ``projected_TC``, each output gradient copied
+      back into its grouped slice. Called without grad by the generator.
+    """
     if projected_TC.requires_grad:
         return _split_in_proj_with_grad(projected_TC, split_sizes, value_head_dim)
     return _split_in_proj_no_grad(projected_TC, split_sizes, value_head_dim)
@@ -499,6 +517,7 @@ class InnerGDN(InnerAttention):
 
     # combo_kernels packs the independent decay-gate and beta-sigmoid kernels into one launch.
     @staticmethod
+    @kernel_override("gdn_gate")
     @local_compile(
         "gdn_gate",
         is_batch_invariant=True,
@@ -511,7 +530,20 @@ class InnerGDN(InnerAttention):
         A_log_H: torch.Tensor,
         dt_bias_H: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Fuse the decay ``g_TH`` and the update gate ``beta_TH``."""
+        """Fuse the decay ``g_TH`` and the update gate ``beta_TH``.
+
+        Kernel contract (H = local value heads):
+
+        - Inputs: ``a_TH`` and ``b_TH`` ``[T, H]``, the decay and update-gate
+          projections (contiguous copies from the in_proj split), bf16 in
+          mixed-precision training; ``A_log_H`` and ``dt_bias_H`` ``[H]``,
+          parameters in float32 or bf16 depending on the flavor.
+        - Outputs: ``g_TH = -exp(A_log_H.float()) * softplus(a_TH.float() +
+          dt_bias_H)`` ``[T, H]`` in float32, and ``beta_TH = sigmoid(b_TH)``
+          ``[T, H]`` in ``b_TH``'s dtype.
+        - Backward: the gradients of all four inputs, each in its input's
+          dtype; those of ``A_log_H`` and ``dt_bias_H`` sum over tokens.
+        """
         g_TH = -torch.exp(A_log_H.float()) * F.softplus(a_TH.float() + dt_bias_H)
         beta_TH = torch.sigmoid(b_TH)
         return g_TH, beta_TH

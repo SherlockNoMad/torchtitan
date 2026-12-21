@@ -32,6 +32,7 @@ import spmd_types as spmd
 import torch
 import torch_remat as remat
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.models.common.attention.gdn import GDN
 from torchtitan.models.common.linear import maybe_gather_tp_input
@@ -149,12 +150,35 @@ class SplitInProjGDN(GDN):
             spmd.PartitionSpec(("dp", "cp"), "tp", None),  # gate_THV
         ),
     )
+    @kernel_override("gdn_split_projections")
     def _split_in_proj(
         projection_TC: torch.Tensor,
         gates_TC: torch.Tensor,
         split_sizes: list[int],
         value_head_dim: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run ``_split_projections`` compiled for training if a backward will run.
+
+        Kernel contract (G = local key heads, K = key head dim, R = value heads
+        per key head, E = R * V, H = G * R local value heads, V =
+        value_head_dim). Runs inside the ``spmd.local_map`` region, so a kernel
+        replaces both compiled splits and receives rank-local tensors; TP
+        shards whole key heads:
+
+        - Inputs: ``projection_TC`` ``[T, G * (2 * K + E)]`` and ``gates_TC``
+          ``[T, G * (E + 2 * R)]``, the two GEMM outputs in one dtype, bf16 in
+          mixed-precision training, rows grouped by key head as
+          ``[q K | k K | v E]`` and ``[z E | a R | b R]``; ``split_sizes``
+          ``[K, K, E, E, R, R]``; ``value_head_dim`` V.
+        - Outputs: contiguous copies in the input dtype: ``mixed_qkv_TC``
+          ``[T, 2 * G * K + H * V]`` as ``[q of every key head | k ... | v
+          ...]``, ``a_TH`` and ``b_TH`` ``[T, H]``, and ``gate_THV`` (z)
+          ``[T, H, V]``; the shared GDN split's outputs on the interleaved
+          layout.
+        - Backward: the gradients of ``projection_TC`` and ``gates_TC``, each
+          output gradient copied back into its grouped slice. Called without
+          grad by the generator.
+        """
         if projection_TC.requires_grad or gates_TC.requires_grad:
             return SplitInProjGDN._split_projections_with_grad(
                 projection_TC, gates_TC, split_sizes, value_head_dim
