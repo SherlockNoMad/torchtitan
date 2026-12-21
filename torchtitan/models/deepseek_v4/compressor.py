@@ -339,12 +339,30 @@ class Indexer(Module):
         )
 
 
+@kernel_override("sparse_indexer_scores")
 @local_compile("sparse_indexer_scores", is_batch_invariant=False, is_bitwise=False)
 def _weighted_relu_scores(
     logits_THK: torch.Tensor,
     idx_w_TH: torch.Tensor,
     valid_TK: torch.Tensor,
 ) -> torch.Tensor:
+    """Head-weighted sum of the ReLU'd indexer logits of each selected slot.
+
+    ``score[t, k] = sum_h relu(logits[t, h, k]) * idx_w[t, h]`` where
+    ``valid_TK``, ``-inf`` elsewhere.
+
+    Kernel contract (T = query tokens, H = index heads, K = selected slots):
+
+    - Inputs: ``logits_THK`` ``[T, H, K]`` (the selected keys' q.k logits)
+      and ``idx_w_TH`` ``[T, H]`` (the scaled head weights), in one dtype
+      (bf16 in mixed-precision training); ``valid_TK`` bool ``[T, K]``.
+    - Output: ``[T, K]`` in the logits' dtype, ``-inf`` where not
+      ``valid_TK``. Reference rounding: the product of the ReLU'd logits and
+      the weights rounds to the input dtype; the head sum accumulates in
+      float32 and rounds once.
+    - Backward: the gradients of ``logits_THK`` and ``idx_w_TH`` in their
+      dtype; invalid slots contribute nothing.
+    """
     topk_scores_TK = (logits_THK.relu() * idx_w_TH.unsqueeze(-1)).sum(dim=1)
     return topk_scores_TK.masked_fill(~valid_TK, -torch.inf)
 
@@ -472,6 +490,7 @@ class InnerIndexer(Module):
         return topk_indices, topk_scores
 
 
+@kernel_override("sparse_indexer_teacher")
 @local_compile("indexer_teacher", is_batch_invariant=False, is_bitwise=False)
 def _sparse_indexer_teacher_chunk(
     *,
@@ -481,14 +500,31 @@ def _sparse_indexer_teacher_chunk(
     softmax_scale: float,
     num_heads: int,
 ) -> torch.Tensor:
-    """Turn a chunk of raw q.k logits into head-averaged teacher target weights."""
+    """Turn a chunk of raw q.k logits into head-averaged teacher target weights.
+
+    ``p[t, k] = sum_h exp(logits[t, h, k] * softmax_scale - lse[t, h]) / num_heads``
+    for valid slots, 0 elsewhere.
+
+    Kernel contract (T = the chunk's tokens, H = local heads, ``num_heads`` =
+    all heads; K = selected slots per query). Every argument is passed by
+    keyword:
+
+    - Inputs: ``logits_THK`` float32 ``[T, H, K]``, the unscaled q.k logits
+      of the selected keys; ``attn_lse_TH`` ``[T, H]``, the main attention
+      kernel's log-sum-exp (a transposed view of its ``[H, T]`` output, used
+      in float32); ``valid_TK`` bool ``[T, K]``, True for a usable,
+      non-padding slot.
+    - Output: float32 ``[T, K]``, ``0`` for invalid slots. The scale,
+      subtraction, exp, head sum and division are float32.
+    - No backward: the teacher target is computed without grad.
+    """
     # attn_lse_TH is from the main attention kernel: window, compressed slots and sink.
     logits_THK = logits_THK * softmax_scale - attn_lse_TH[:, :, None].float()
     logits_THK = logits_THK.masked_fill(~valid_TK[:, None], -torch.inf)
     return logits_THK.exp().sum(dim=1) / num_heads
 
 
-@kernel_override("sparse_indexer_teacher")
+@kernel_override("sparse_indexer_topk_teacher")
 def _sparse_indexer_teacher(
     q_THD: torch.Tensor,
     cmp_k_SD: torch.Tensor,
@@ -525,6 +561,9 @@ def _sparse_indexer_teacher(
       division are float32.
     - No backward: the teacher target is computed without grad. The caller
       sums the output over tensor-parallel ranks.
+
+    The reference runs each chunk's scale, exp and head sum through
+    ``_sparse_indexer_teacher_chunk``, the ``sparse_indexer_teacher`` point.
     """
     # One bf16/fp16 GEMM that sums in fp32: ~2.5x faster than the fp32 einsum below
     # (GB300), and the keys are gathered at half the size. aten::bmm.dtype has no CPU
@@ -637,6 +676,7 @@ class SparseIndexerLoss(AuxLoss):
         return p_TK
 
     @staticmethod
+    @kernel_override("sparse_indexer_kl")
     @local_compile("indexer_loss", is_batch_invariant=False, is_bitwise=False)
     def _logged_kl(
         p_TK: torch.Tensor,
@@ -646,7 +686,24 @@ class SparseIndexerLoss(AuxLoss):
         *,
         mass_weighted: bool,
     ) -> torch.Tensor:
-        """Compute summed per-token KL over valid sparse-indexer slots."""
+        """Compute summed per-token KL over valid sparse-indexer slots.
+
+        ``kl = sum_{t, k valid} xlogy(w, t_TK) - w * log_softmax(logits_TK)``
+        with ``w = p_TK if mass_weighted else t_TK``; the log-softmax runs over
+        each token's valid slots (a token without any gets a uniform row, then
+        masked out).
+
+        Kernel contract (T = tokens, K = selected slots per token):
+
+        - Inputs: ``p_TK`` float32 ``[T, K]``, the head-averaged teacher;
+          ``t_TK`` float32 ``[T, K]``, its L1 normalization per token;
+          ``logits_TK`` float32 ``[T, K]``, the upcast indexer scores
+          (``-inf`` in unusable slots); ``slot_valid_TK`` bool ``[T, K]``,
+          True for a usable, non-padding slot.
+        - Output: the summed KL, a float32 scalar; every op is float32.
+        - Backward: the gradient of ``logits_TK`` only (the teacher takes
+          none), 0 in invalid slots.
+        """
         log_student_TK = F.log_softmax(
             logits_TK.masked_fill(~slot_valid_TK, -torch.inf).masked_fill(
                 ~slot_valid_TK.any(dim=-1, keepdim=True), 0.0

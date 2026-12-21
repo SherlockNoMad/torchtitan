@@ -16,6 +16,7 @@ import torch_remat as remat
 from torch import nn
 
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile, LocalCompileConfig
 from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
 from torchtitan.distributed.spmd_types import (
@@ -148,6 +149,41 @@ def _split_qkv(
     )
 
 
+@kernel_override("muse_spark_attention_output")
+@local_compile(
+    "muse_spark_attention_output", is_batch_invariant=False, is_bitwise=False
+)
+def _flatten_attention_output(
+    output_TNH: torch.Tensor,
+    output_gate_TO: torch.Tensor | None,
+    *,
+    norm_eps: float,
+) -> torch.Tensor:
+    """RMS-normalize each head of the attention output, flatten the heads, and gate.
+
+    ``rms_norm(output_TNH, eps).reshape(T, N * H) * sigmoid(output_gate_TO)``;
+    ungated when ``output_gate_TO`` is None.
+
+    Kernel contract (T = tokens, N = local query heads, H = head dim):
+
+    - Inputs: ``output_TNH`` ``[T, N, H]``, the inner attention's output (bf16
+      in mixed-precision training; any strides); ``output_gate_TO``
+      ``[T, N * H]`` in the same dtype, the output gate's logits, or None.
+    - Output: contiguous ``[T, N * H]`` in the input dtype.
+      ``torch.nn.functional.rms_norm`` over H without a weight (statistics in
+      float32, rounded once); the sigmoid and the gating product each round
+      to the input dtype.
+    - Backward: the gradients of ``output_TNH`` and ``output_gate_TO`` in
+      their dtype.
+    """
+    output_TNH = output_TNH.contiguous()
+    output_TNH = F.rms_norm(output_TNH, (output_TNH.shape[-1],), None, norm_eps)
+    output_TO = output_TNH.reshape(output_TNH.shape[0], -1)
+    if output_gate_TO is not None:
+        output_TO = output_TO * torch.sigmoid(output_gate_TO)
+    return output_TO
+
+
 class MuseSparkAttention(GQAttention):
     @dataclass(kw_only=True, slots=True)
     class Config(GQAttention.Config):
@@ -264,22 +300,163 @@ class MuseSparkAttention(GQAttention):
             query_TNH, key_TKH = self.rope(query_TNH, key_TKH, positions)
         return query_TNH, key_TKH, value_TKH
 
-    @local_compile(
-        "muse_spark_attention_output", is_batch_invariant=False, is_bitwise=False
-    )
     def _flatten_attention_output(
         self,
         output_TNH: torch.Tensor,
         output_gate_TO: torch.Tensor | None,
     ) -> torch.Tensor:
-        """Flatten the heads, applying the configured per-head norm and sigmoid gate."""
-        output_TNH = output_TNH.contiguous()
-        if self.output_norm is not None:
-            output_TNH = self.output_norm(output_TNH)
-        output_TO = output_TNH.reshape(output_TNH.shape[0], -1)
-        if output_gate_TO is not None:
-            output_TO = output_TO * torch.sigmoid(output_gate_TO)
-        return output_TO
+        """Flatten the heads, applying the per-head output norm and sigmoid gate."""
+        # Every flavor's output norm is a weightless RMSNorm over each head.
+        if self.output_norm is None or self.output_norm.weight is not None:
+            raise ValueError("MuseSparkAttention needs a weightless output_norm.")
+        return _flatten_attention_output(
+            output_TNH, output_gate_TO, norm_eps=self.output_norm.eps
+        )
+
+
+def _gain_center_tensor(gain_center: float) -> torch.Tensor:
+    """``gain_center`` as the fp32 CPU scalar that compiled norm regions read."""
+    return torch.tensor(gain_center, dtype=torch.float32, device="cpu")
+
+
+def _gain_centered_weight(
+    weight_D: torch.Tensor,
+    gain_center: float,
+    gain_center_tensor: torch.Tensor,
+) -> torch.Tensor:
+    """``weight_D + gain_center``, a gain-centered norm's effective weight.
+
+    Compiled code reads gain_center from ``gain_center_tensor``, its fp32 CPU
+    copy, so every graph takes it as an input and saves the same tensors. A
+    float is baked into layer 0's graph, and remat recompute of layer 0 can run
+    layer 1's graph, which saves different tensors (CheckpointError). Eager
+    keeps the float: SPMD typechecking rejects untyped tensors.
+    TODO(pytorch/pytorch#166926): drop the copy once recompute reuses the
+    forward's graph.
+    """
+    if torch.compiler.is_compiling():
+        return weight_D + gain_center_tensor
+    return weight_D + gain_center
+
+
+# Limit 32, not the default 8: all residual-stream norms share this region. Pretraining uses 12
+# graphs (weight or none, 8192- or 4096-wide weight, FSDP-wrapped or plain). An RL trainer adds a
+# no_grad log-prob pass and micro-batches of varying token counts: 22 graphs measured on Muse Spark
+# with the dapo_math recipe's LoRA setup, so 16 fails the first training step (fullgraph=True).
+@local_compile(
+    "muse_spark_rmsnorm",
+    is_batch_invariant=False,
+    is_bitwise=False,
+    recompile_limit=32,
+)
+def _rms_norm(
+    x_TD: torch.Tensor,
+    weight_D: torch.Tensor | None,
+    gain_center_tensor: torch.Tensor,
+    *,
+    gain_center: float,
+    eps: float,
+) -> torch.Tensor:
+    input_dtype = x_TD.dtype
+    effective_weight_D = None
+    if weight_D is not None:
+        effective_weight_D = _gain_centered_weight(
+            weight_D, gain_center, gain_center_tensor
+        )
+        # F.rms_norm runs one fused kernel only when weight and input dtypes match.
+        # Without the cast, the fp32 stream and a bf16 weight run ~20 small kernels.
+        effective_weight_D = effective_weight_D.to(input_dtype)
+    output_TD = F.rms_norm(x_TD, (x_TD.shape[-1],), effective_weight_D, eps)
+    return output_TD.to(input_dtype)
+
+
+@kernel_override("muse_spark_rmsnorm")
+def _muse_spark_rmsnorm(
+    x_TD: torch.Tensor,
+    weight_D: torch.Tensor | None,
+    *,
+    gain_center: float,
+    eps: float,
+) -> torch.Tensor:
+    """RMSNorm over the last dim with the gain-centered weight.
+
+    ``rms_norm(x_TD, (weight_D + gain_center).to(x_TD.dtype), eps)``, without a
+    weight when ``weight_D`` is None. Runs the ``muse_spark_rmsnorm`` region.
+
+    Kernel contract (T = tokens, D = the normalized dim):
+
+    - Inputs: ``x_TD`` ``[T, D]`` (the float32 residual stream, or bf16);
+      ``weight_D`` ``[D]``, stored minus ``gain_center`` (bf16 under mixed
+      precision), or None for a norm without a weight.
+    - Output: ``[T, D]`` in ``x_TD``'s dtype. ``weight_D + gain_center``
+      rounds to the weight's dtype, then casts to ``x_TD``'s;
+      ``torch.nn.functional.rms_norm`` computes its statistics in float32 and
+      rounds once.
+    - Backward: the gradients of ``x_TD`` and ``weight_D`` in their dtypes;
+      the weight's sums over tokens.
+    """
+    return _rms_norm(
+        x_TD,
+        weight_D,
+        _gain_center_tensor(gain_center),
+        gain_center=gain_center,
+        eps=eps,
+    )
+
+
+@local_compile(
+    "muse_spark_input_scaled_rmsnorm", is_batch_invariant=False, is_bitwise=False
+)
+def _input_scaled_rms_norm(
+    x_TD: torch.Tensor,
+    weight_D: torch.Tensor | None,
+    gain_center_tensor: torch.Tensor,
+    *,
+    gain_center: float,
+    eps: float,
+) -> torch.Tensor:
+    input_dtype = x_TD.dtype
+    if weight_D is not None:
+        x_TD = _gain_centered_weight(weight_D, gain_center, gain_center_tensor) * x_TD
+    output_TD = F.rms_norm(x_TD, (x_TD.shape[-1],), None, eps)
+    return output_TD.to(input_dtype)
+
+
+@kernel_override("muse_spark_input_scaled_rmsnorm")
+def _muse_spark_input_scaled_rmsnorm(
+    x_TD: torch.Tensor,
+    weight_D: torch.Tensor | None,
+    *,
+    gain_center: float,
+    eps: float,
+) -> torch.Tensor:
+    """Scale the input by the gain-centered weight, then RMSNorm the last dim.
+
+    ``rms_norm((weight_D + gain_center) * x_TD, eps)`` without a weight, cast
+    back to ``x_TD``'s dtype. Runs the ``muse_spark_input_scaled_rmsnorm``
+    region.
+
+    Kernel contract (T = rows: tokens, or routed token copies for the routed
+    experts' output; D = the normalized dim):
+
+    - Inputs: ``x_TD`` ``[T, D]`` (the float32 residual stream, or the bf16
+      routed expert output); ``weight_D`` ``[D]``, stored minus
+      ``gain_center`` (bf16 under mixed precision). Every flavor's norm has a
+      weight; None (no input scale) comes only from a norm built without one.
+    - Output: ``[T, D]`` in ``x_TD``'s dtype. ``weight_D + gain_center``
+      rounds to the weight's dtype; its product with ``x_TD`` runs in their
+      promoted dtype; ``torch.nn.functional.rms_norm`` computes its
+      statistics in float32; the result rounds once to ``x_TD``'s dtype.
+    - Backward: the gradients of ``x_TD`` and ``weight_D`` in their dtypes;
+      the weight's sums over rows.
+    """
+    return _input_scaled_rms_norm(
+        x_TD,
+        weight_D,
+        _gain_center_tensor(gain_center),
+        gain_center=gain_center,
+        eps=eps,
+    )
 
 
 class MuseSparkRMSNorm(RMSNorm):
@@ -290,46 +467,23 @@ class MuseSparkRMSNorm(RMSNorm):
     def __init__(self, config: Config):
         super().__init__(config)
         self.gain_center = config.gain_center
-        # Compiled code reads gain_center from this tensor, so every graph takes it as an
-        # input and saves the same tensors. A float is baked into layer 0's graph, and remat
-        # recompute of layer 0 can run layer 1's graph, which saves different tensors
-        # (CheckpointError). Eager keeps the float: SPMD typechecking rejects untyped tensors.
-        # TODO(pytorch/pytorch#166926): drop the copy once recompute reuses the forward's graph.
-        self._gain_center_tensor = torch.tensor(
-            config.gain_center, dtype=torch.float32, device="cpu"
-        )
+        # For compiled callers: see _gain_centered_weight.
+        self._gain_center_tensor = _gain_center_tensor(config.gain_center)
 
-    def _get_effective_weight(self) -> torch.Tensor | None:
-        if self.weight is None:
-            return None
-        if torch.compiler.is_compiling():
-            return self.weight + self._gain_center_tensor
-        return self.weight + self.gain_center
-
-    # Limit 32, not the default 8: all residual-stream norms share this region. Pretraining uses 12
-    # graphs (weight or none, 8192- or 4096-wide weight, FSDP-wrapped or plain). An RL trainer adds a
-    # no_grad log-prob pass and micro-batches of varying token counts: 22 graphs measured on Muse Spark
-    # with the dapo_math recipe's LoRA setup, so 16 fails the first training step (fullgraph=True).
-    @local_compile(
-        "muse_spark_rmsnorm",
-        is_batch_invariant=False,
-        is_bitwise=False,
-        recompile_limit=32,
-    )
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        input_dtype = input.dtype
-        effective_weight_D = self._get_effective_weight()
-        if effective_weight_D is not None:
-            # F.rms_norm runs one fused kernel only when weight and input dtypes match.
-            # Without the cast, the fp32 stream and a bf16 weight run ~20 small kernels.
-            effective_weight_D = effective_weight_D.to(input_dtype)
-        output_TD = F.rms_norm(
-            input,
-            self.normalized_shape,
-            effective_weight_D,
-            self.eps,
+        if torch.compiler.is_compiling():
+            # Traced by an enclosing compiled function: run the region's ops with
+            # this module's gain_center tensor, outside the kernel override point.
+            return _rms_norm(
+                input,
+                self.weight,
+                self._gain_center_tensor,
+                gain_center=self.gain_center,
+                eps=self.eps,
+            )
+        return _muse_spark_rmsnorm(
+            input, self.weight, gain_center=self.gain_center, eps=self.eps
         )
-        return output_TD.to(input_dtype)
 
 
 class MuseSparkRMSNormWithInputScale(MuseSparkRMSNorm):
@@ -337,16 +491,56 @@ class MuseSparkRMSNormWithInputScale(MuseSparkRMSNorm):
     class Config(MuseSparkRMSNorm.Config):
         pass
 
-    @local_compile(
-        "muse_spark_input_scaled_rmsnorm", is_batch_invariant=False, is_bitwise=False
-    )
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        input_dtype = input.dtype
-        effective_weight_D = self._get_effective_weight()
-        if effective_weight_D is not None:
-            input = effective_weight_D * input
-        output_TD = F.rms_norm(input, self.normalized_shape, None, self.eps)
-        return output_TD.to(input_dtype)
+        if torch.compiler.is_compiling():
+            # Traced by an enclosing compiled function, such as the
+            # moe_masked_output_postprocess region: as in MuseSparkRMSNorm.
+            return _input_scaled_rms_norm(
+                input,
+                self.weight,
+                self._gain_center_tensor,
+                gain_center=self.gain_center,
+                eps=self.eps,
+            )
+        return _muse_spark_input_scaled_rmsnorm(
+            input, self.weight, gain_center=self.gain_center, eps=self.eps
+        )
+
+
+@kernel_override("muse_spark_residual")
+@local_compile("muse_spark_residual", is_batch_invariant=True, is_bitwise=False)
+def _norm_preserving_residual(
+    stream_TD: torch.Tensor,
+    branch_TD: torch.Tensor,
+    gate_D: torch.Tensor,
+    *,
+    temperature: float,
+    eps: float,
+) -> torch.Tensor:
+    """Add a branch to the residual stream with gated, norm-preserving weights.
+
+    With ``s = fp32(gate_D) / temperature``: ``beta = sigmoid(s)``,
+    ``alpha = sqrt(max(sigmoid(-s) * (1 + beta), eps))`` and the output is
+    ``alpha * stream_TD + beta * branch_TD``.
+
+    Kernel contract (T = tokens, D = model dim):
+
+    - Inputs: ``stream_TD`` ``[T, D]``, the residual stream (float32, the
+      ``residual_dtype``); ``branch_TD`` ``[T, D]``, the attention or
+      feed-forward branch (bf16), cast to the stream's dtype; ``gate_D``
+      ``[D]``, the gate parameter (bf16 under mixed precision).
+    - Output: ``[T, D]`` in the stream's dtype. The coefficients, both
+      products and their sum are float32 (without FMA contraction in the
+      reference), rounded once to the stream's dtype.
+    - Backward: the gradients of all three inputs in their dtypes; the gate's
+      sums over tokens.
+    """
+    scaled_gate_1D = gate_D.reshape(1, -1).float() / temperature
+    beta_1D = torch.sigmoid(scaled_gate_1D)
+    alpha_squared_1D = torch.sigmoid(-scaled_gate_1D) * (1.0 + beta_1D)
+    alpha_1D = torch.sqrt(torch.clamp(alpha_squared_1D, min=eps))
+    output_TD = alpha_1D * stream_TD + beta_1D * branch_TD.to(stream_TD.dtype)
+    return output_TD.to(stream_TD.dtype)
 
 
 class MuseSparkNormPreservingResidualConnection(Module):
@@ -362,25 +556,18 @@ class MuseSparkNormPreservingResidualConnection(Module):
         self.eps = config.eps
         self.gate = nn.Parameter(torch.empty(config.dim))
 
-    def _coefficients(
-        self,
-        scaled_gate_1D: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        beta_1D = torch.sigmoid(scaled_gate_1D)
-        alpha_squared_1D = torch.sigmoid(-scaled_gate_1D) * (1.0 + beta_1D)
-        alpha_1D = torch.sqrt(torch.clamp(alpha_squared_1D, min=self.eps))
-        return alpha_1D, beta_1D
-
-    @local_compile("muse_spark_residual", is_batch_invariant=True, is_bitwise=False)
     def forward(
         self,
         stream_TD: torch.Tensor,
         branch_TD: torch.Tensor,
     ) -> torch.Tensor:
-        scaled_gate_1D = self.gate.reshape(1, -1).float() / self.temperature
-        alpha_1D, beta_1D = self._coefficients(scaled_gate_1D)
-        output_TD = alpha_1D * stream_TD + beta_1D * branch_TD.to(stream_TD.dtype)
-        return output_TD.to(stream_TD.dtype)
+        return _norm_preserving_residual(
+            stream_TD,
+            branch_TD,
+            self.gate,
+            temperature=self.temperature,
+            eps=self.eps,
+        )
 
 
 class MuseSparkEmbeddingWithNorm(Module):
@@ -403,6 +590,40 @@ class MuseSparkEmbeddingWithNorm(Module):
         return output_TD * self.multiplier
 
 
+# TODO(ruisizhang123): the compiled bwd still computes
+# dz * temp * (1 - tanh^2) * (1/temp) * mult (4 fp32 roundings). A custom
+# autograd.Function bwd (recompute tanh from the saved fp32 logits) can cancel
+# temp * (1/temp) into dz * mult * (1 - tanh^2) (2 roundings).
+@kernel_override("muse_spark_logit_postprocess")
+@local_compile(
+    "muse_spark_logit_postprocess", is_batch_invariant=True, is_bitwise=False
+)
+def _postprocess_logits(
+    logits_TV: torch.Tensor,
+    *,
+    output_multiplier: float,
+    output_soft_cap_temp: float | None,
+) -> torch.Tensor:
+    """Apply Muse Spark Open's output scaling and smooth logit cap.
+
+    ``temp * tanh(logits_TV * output_multiplier / temp)``, or
+    ``logits_TV * output_multiplier`` when ``output_soft_cap_temp`` is None.
+
+    Kernel contract (T = tokens, V = vocab, a TP shard of it under loss
+    parallelism):
+
+    - Input: ``logits_TV`` ``[T, V]``, the LM head's output (float32: a
+      ``HiMidLoLinear``).
+    - Output: ``[T, V]`` in the logits' dtype. The multiply, divide, tanh and
+      product with ``temp`` run in that dtype, in that order.
+    - Backward: the gradient of ``logits_TV`` in its dtype.
+    """
+    scaled_logits_TV = logits_TV * output_multiplier
+    if output_soft_cap_temp is None:
+        return scaled_logits_TV
+    return output_soft_cap_temp * torch.tanh(scaled_logits_TV / output_soft_cap_temp)
+
+
 class MuseSparkLMHead(HiMidLoLinear):
     @dataclass(kw_only=True, slots=True)
     class Config(HiMidLoLinear.Config):
@@ -414,20 +635,12 @@ class MuseSparkLMHead(HiMidLoLinear):
         self.output_multiplier = config.output_multiplier
         self.output_soft_cap_temp = config.output_soft_cap_temp
 
-    # TODO(ruisizhang123): the compiled bwd still computes
-    # dz * temp * (1 - tanh^2) * (1/temp) * mult (4 fp32 roundings). A custom
-    # autograd.Function bwd (recompute tanh from the saved fp32 logits) can cancel
-    # temp * (1/temp) into dz * mult * (1 - tanh^2) (2 roundings).
-    @local_compile(
-        "muse_spark_logit_postprocess", is_batch_invariant=True, is_bitwise=False
-    )
     def postprocess_logits(self, logits_TV: torch.Tensor) -> torch.Tensor:
         """Apply Muse Spark Open's output scaling and smooth logit cap."""
-        scaled_logits_TV = logits_TV * self.output_multiplier
-        if self.output_soft_cap_temp is None:
-            return scaled_logits_TV
-        return self.output_soft_cap_temp * torch.tanh(
-            scaled_logits_TV / self.output_soft_cap_temp
+        return _postprocess_logits(
+            logits_TV,
+            output_multiplier=self.output_multiplier,
+            output_soft_cap_temp=self.output_soft_cap_temp,
         )
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
