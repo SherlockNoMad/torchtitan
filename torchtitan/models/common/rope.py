@@ -273,26 +273,6 @@ class ComplexRoPE(RoPE):
     class Config(RoPE.Config):
         pass
 
-    # Cat options: only fp32/fp16 inputs reach the stack (bf16 writes int32 pairs); they write
-    # each half with one store, instead of one masked kernel over both.
-    # No pointwise autotuning: the rotation's kernel configs can round differently (likely FMA
-    # contraction), so picking one by timing could change numerics from run to run.
-    # recompile_limit counts graphs per process; one more raises. DeepSeek-V4 calls this from
-    # 4 sites, one graph each, so its recipes compile 4. no_grad calls double that to 8. A
-    # second token count recompiles each graph with a dynamic size: up to 16. Unpacked batches
-    # and calls without positions take other paths through the compressor, and a token count
-    # that leaves one compressed entry adds a few more: up to 26 in one process. Hence 32.
-    @local_compile(
-        "rope",
-        is_batch_invariant=True,
-        is_bitwise=False,
-        recompile_limit=32,
-        options={
-            "max_pointwise_cat_inputs": 0,
-            "max_complex_pointwise_cat_inputs": 0,
-            "triton.autotune_pointwise": False,
-        },
-    )
     def forward(
         self,
         query: torch.Tensor,
@@ -301,7 +281,7 @@ class ComplexRoPE(RoPE):
         *,
         inverse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        return super().forward(query, key, positions, inverse=inverse)
+        return _complex_rope(query, key, positions, self.cache, inverse=inverse)
 
     def _precompute_cache(self) -> torch.Tensor:
         """Precompute complex cis values.
@@ -326,18 +306,7 @@ class ComplexRoPE(RoPE):
             Complex cache of shape ``(T, 1, dim / 2)``; under compile, its real view
             ``(T, 1, dim)`` with each ``(cos, sin)`` pair adjacent.
         """
-        if positions is not None:
-            _maybe_check_max_pos(positions, max_valid_pos=self.cache.shape[0] - 1)
-        if torch.compiler.is_compiling():
-            # Gather rows of the real view, (T, 1, dim): Inductor can't load complex, so a complex
-            # gather runs as its own kernel, while a float gather fuses into the rotation.
-            return _reshape_for_broadcast(
-                torch.view_as_real(self.cache).flatten(-2), query.shape, positions
-            )
-        # Complex RoPE cache has width dim / 2 because each complex value
-        # represents a pair of real dimensions.
-        complex_query_shape = (*query.shape[:-1], query.shape[-1] // 2)
-        return _reshape_for_broadcast(self.cache, complex_query_shape, positions)
+        return _complex_cache_rows(self.cache, query, positions)
 
     @staticmethod
     def apply_rotary_emb(
@@ -376,6 +345,87 @@ class ComplexRoPE(RoPE):
         xk_ = torch.view_as_complex(key.float().reshape(*key.shape[:-1], -1, 2))
         key_out = torch.view_as_real(xk_ * rope_cache).flatten(-2).type_as(key)
         return query_out, key_out
+
+
+def _complex_cache_rows(
+    cache: torch.Tensor,
+    query: torch.Tensor,
+    positions: torch.Tensor | None,
+) -> torch.Tensor:
+    """``ComplexRoPE._reshape_cache`` for a given complex ``cache``."""
+    if positions is not None:
+        _maybe_check_max_pos(positions, max_valid_pos=cache.shape[0] - 1)
+    if torch.compiler.is_compiling():
+        # Gather rows of the real view, (T, 1, dim): Inductor can't load complex, so a complex
+        # gather runs as its own kernel, while a float gather fuses into the rotation.
+        return _reshape_for_broadcast(
+            torch.view_as_real(cache).flatten(-2), query.shape, positions
+        )
+    # Complex RoPE cache has width dim / 2 because each complex value
+    # represents a pair of real dimensions.
+    complex_query_shape = (*query.shape[:-1], query.shape[-1] // 2)
+    return _reshape_for_broadcast(cache, complex_query_shape, positions)
+
+
+# Cat options: only fp32/fp16 inputs reach the stack (bf16 writes int32 pairs); they write
+# each half with one store, instead of one masked kernel over both.
+# No pointwise autotuning: the rotation's kernel configs can round differently (likely FMA
+# contraction), so picking one by timing could change numerics from run to run.
+# recompile_limit counts graphs per process; one more raises. DeepSeek-V4 calls this from
+# 4 sites, one graph each, so its recipes compile 4. no_grad calls double that to 8. A
+# second token count recompiles each graph with a dynamic size: up to 16. Unpacked batches
+# and calls without positions take other paths through the compressor, and a token count
+# that leaves one compressed entry adds a few more: up to 26 in one process. Hence 32.
+@local_compile(
+    "rope",
+    is_batch_invariant=True,
+    is_bitwise=False,
+    recompile_limit=32,
+    options={
+        "max_pointwise_cat_inputs": 0,
+        "max_complex_pointwise_cat_inputs": 0,
+        "triton.autotune_pointwise": False,
+    },
+)
+def _complex_rope_region(
+    query: torch.Tensor,
+    key: torch.Tensor | None,
+    positions: torch.Tensor | None,
+    cache: torch.Tensor,
+    *,
+    inverse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Rotate the query (and key) by each token's row of the complex RoPE cache.
+
+    ``ComplexRoPE.forward``, with the module's ``cache`` buffer passed in.
+
+    Kernel contract (``complex_rope``), with ``R`` the rotary width:
+
+    - ``query``: ``[T, N, R]`` (bf16 in training), ``N`` the rank-local
+      heads; it may be a strided view, such as the last ``R`` columns of
+      wider rows. ``key``: ``[T, K, R]`` in the same dtype, or ``None``.
+    - ``positions``: int64 ``[T]``, or ``None`` for ``0 .. T-1``.
+    - ``cache``: complex64 ``[max_context_length, R / 2]``,
+      ``exp(i * position * inv_freq)``; it does not require grad.
+    - Each pair ``(x[2j], x[2j + 1])`` of ``query`` and ``key``, upcast to
+      float32 as ``x[2j] + i * x[2j + 1]``, is multiplied by
+      ``cache[positions[t], j]`` (by its conjugate if ``inverse``) and cast
+      once to the input dtype. Eager runs one complex64 multiply; compiled,
+      the region rotates in real float32 arithmetic, within 1 bf16 ulp of it.
+    - Returns ``out_query`` if ``key`` is ``None``, else
+      ``(out_query, out_key)``.
+    - Backward: for each of ``query`` and ``key``, the output gradient upcast
+      to float32 and rotated by the opposite angle, cast once to the input
+      dtype. ``cache`` and ``positions`` get no gradient.
+    """
+    rope_cache = _complex_cache_rows(cache, query, positions)
+    return ComplexRoPE.apply_rotary_emb(query, key, rope_cache, inverse=inverse)
+
+
+# Declared above the region, so an active kernel replaces it. A region that runs this
+# rotation in its own compiled body (DeepSeek-V3's mla_qk) calls _complex_rope_region
+# instead: no kernel runs inside a still-compiled region.
+_complex_rope = kernel_override("complex_rope")(_complex_rope_region)
 
 
 class _RotatePairs(torch.autograd.Function):
