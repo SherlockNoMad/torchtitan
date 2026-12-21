@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import torch
 import torch_remat as remat
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.models.common.attention import (
     Attention,
@@ -151,8 +152,22 @@ class KimiMLAAttention(Attention):
         return self.wo(out_TD)
 
     @staticmethod
+    @kernel_override("attn_output_gate_flat")
     @local_compile("attn_output_gate", is_batch_invariant=True, is_bitwise=False)
     def _apply_output_gate(
         out_THV: torch.Tensor, gate_TD: torch.Tensor
     ) -> torch.Tensor:
+        """Gate the attention output with a dense gate, flattening heads into features.
+
+        Kernel contract:
+
+        - Inputs: ``out_THV`` ``[T, H, V]``, the inner attention output (not
+          always contiguous); ``gate_TD`` ``[T, H * V]``, the gate projection's
+          output; both in the model dtype (bf16).
+        - Output: ``out_THV.flatten(-2) * sigmoid(gate_TD)``, ``[T, H * V]`` in
+          the inputs' dtype.
+        - Backward: ``grad_out = (g * sigmoid(gate_TD)).view(T, H, V)`` and
+          ``grad_gate_TD = g * out_THV.flatten(-2) * sigmoid'(gate_TD)``, in the
+          inputs' dtypes.
+        """
         return out_THV.flatten(-2) * torch.sigmoid(gate_TD)

@@ -12,6 +12,7 @@ import spmd_types as spmd
 import torch
 import torch_remat as remat
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import (
@@ -74,9 +75,19 @@ class SigmoidGatedFeedForward(DenseFeedForward):
         return sigmoid_gate(gate_out_T1, out_TD)
 
 
+@kernel_override("shared_expert_gate")
 @local_compile("shared_expert_gate", is_batch_invariant=True, is_bitwise=False)
 def sigmoid_gate(gate_T1: torch.Tensor, out_TD: torch.Tensor) -> torch.Tensor:
-    """Scale each token's output by the sigmoid of its gate."""
+    """Scale each token's output by the sigmoid of its gate.
+
+    Kernel contract:
+
+    - Inputs: ``gate_T1`` ``[T, 1]``, the gate projection's output; ``out_TD``
+      ``[T, D]``, the shared expert's output; both in the model dtype (bf16).
+    - Output: ``sigmoid(gate_T1) * out_TD``, ``[T, D]`` in the inputs' dtype.
+    - Backward: ``grad_out_TD = g * sigmoid(gate_T1)`` and ``grad_gate_T1 =
+      sum_D(g * out_TD) * sigmoid'(gate_T1)``, in the inputs' dtypes.
+    """
     return torch.sigmoid(gate_T1) * out_TD
 
 
