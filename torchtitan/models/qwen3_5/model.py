@@ -103,6 +103,9 @@ def _offset_rmsnorm(
     - Backward: the gradients of ``x_TD`` and ``weight_D`` in their dtypes,
       autograd's of the float32 ops above; the weight gradient sums over all
       rows in float32.
+    - Not covered: the generator's QSA indexer decode
+      (``VLLMQSAIndexer._decode_prep``, always compiled) calls
+      ``_offset_rmsnorm_region``.
     """
     return _offset_rmsnorm_region(x_TD, weight_D, eps=eps)
 

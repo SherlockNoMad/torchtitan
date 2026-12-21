@@ -227,6 +227,10 @@ def _qwen3_8_flash_next_rope_region(
       ``NotImplementedError``.
     - Backward: autograd of those input-dtype ops for ``query`` and ``key``;
       ``cache`` and ``positions`` get no gradient.
+    - Not covered: the attention's partial RoPE (map
+      ``qwen3_8_flash_next_partial_rope``) and ``MRoPE.forward`` traced by an
+      enclosing compiled function (the generator's QSA indexer decode) call
+      ``_qwen3_8_flash_next_rope_region``.
     """
     rope_cache = _mrope_cache_rows(cache, query, positions, mrope_section)
     return MRoPE.apply_rotary_emb(query, key, rope_cache, inverse=inverse)

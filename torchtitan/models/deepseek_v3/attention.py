@@ -262,6 +262,8 @@ def _mla_qk(
     - Backward: copied columns pass the output gradient through; rotated
       columns rotate it by the opposite angle in float32, cast once to the
       input dtype. ``cache`` and ``positions`` get no gradient.
+    - Not covered: RoPEs other than exactly ``ComplexRoPE`` run
+      ``DeepSeekMLAAttention._split_rope_cat``.
     """
     k_pe = k_pe.unsqueeze(1)
     if (

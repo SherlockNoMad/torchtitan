@@ -176,6 +176,8 @@ def _flatten_attention_output(
       to the input dtype.
     - Backward: the gradients of ``output_TNH`` and ``output_gate_TO`` in
       their dtype.
+    - Not covered: output norms other than exactly weightless ``RMSNorm``, or
+      none, run ``MuseSparkAttention._flatten_with_modules``.
     """
     output_TNH = output_TNH.contiguous()
     output_TNH = F.rms_norm(output_TNH, (output_TNH.shape[-1],), None, norm_eps)
@@ -336,6 +338,8 @@ class MuseSparkAttention(GQAttention):
           in ``qkv``'s dtype.
         - Backward: the gradient of ``qkv`` through those ops; ``positions``
           and ``cache`` get no gradient.
+        - Not covered: q/k norms other than exactly weightless ``RMSNorm`` and
+          RoPEs other than exactly ``ComplexRoPE`` run ``_prepare_with_modules``.
         """
         # The q/k copies fuse into the norms, and the norm backward writes the qkv grad
         # directly.
@@ -603,6 +607,9 @@ def _muse_spark_input_scaled_rmsnorm(
       statistics in float32; the result rounds once to ``x_TD``'s dtype.
     - Backward: the gradients of ``x_TD`` and ``weight_D`` in their dtypes;
       the weight's sums over rows.
+    - Not covered: the routed experts' norm traced inside the
+      ``moe_masked_output_postprocess`` region (the ``is_compiling()`` branch of
+      ``MuseSparkRMSNormWithInputScale.forward``) calls ``_input_scaled_rms_norm``.
     """
     return _input_scaled_rms_norm(
         x_TD,

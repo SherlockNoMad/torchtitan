@@ -412,6 +412,10 @@ def _complex_rope_region(
     - Backward: for each of ``query`` and ``key``, the output gradient upcast
       to float32 and rotated by the opposite angle, cast once to the input
       dtype. ``cache`` and ``positions`` get no gradient.
+    - Not covered: DeepSeek-V3's ``mla_qk`` and Muse Spark's
+      ``muse_spark_attention_qk`` call ``_complex_rope_region`` directly (map
+      those names), as does ``ComplexRoPE.forward`` traced by an enclosing
+      compiled function.
     """
     rope_cache = _complex_cache_rows(cache, query, positions)
     return ComplexRoPE.apply_rotary_emb(query, key, rope_cache, inverse=inverse)
@@ -689,6 +693,9 @@ def _cos_sin_rope_region(
       ``query`` and ``key``, with ``g`` the output gradient in float32 and
       ``rotate_half_t(y) = cat(y[..., R/2:], -y[..., :R/2])``, cast once to
       the input dtype. ``cache`` and ``positions`` get no gradient.
+    - Not covered: ``CosSinRoPE.forward`` traced by an enclosing compiled
+      function (DeepSeek-V3's and Muse Spark's module paths with a
+      ``CosSinRoPE``) calls ``_cos_sin_rope_region``.
     """
     rope_cache = _cos_sin_cache_rows(cache, query, positions)
     return CosSinRoPE.apply_rotary_emb(query, key, rope_cache, inverse=inverse)
