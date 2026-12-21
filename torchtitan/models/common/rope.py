@@ -298,19 +298,6 @@ class ComplexRoPE(RoPE):
         angles_PF = torch.outer(positions_P, inv_freq_F).float()
         return torch.polar(torch.ones_like(angles_PF), angles_PF)  # complex64
 
-    def _reshape_cache(
-        self,
-        query: torch.Tensor,
-        positions: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Return the cache shaped for query/key broadcast.
-
-        Returns:
-            Complex cache of shape ``(T, 1, dim / 2)``; under compile, its real view
-            ``(T, 1, dim)`` with each ``(cos, sin)`` pair adjacent.
-        """
-        return _complex_cache_rows(self.cache, query, positions)
-
     @staticmethod
     def apply_rotary_emb(
         query: torch.Tensor,
@@ -323,7 +310,7 @@ class ComplexRoPE(RoPE):
         if torch.compiler.is_compiling():
             # Inductor can't compile a complex multiply, so rotate in real arithmetic: it fuses
             # with the casts, within 1 bf16 ulp of eager. Eager keeps the complex ops.
-            # _reshape_cache hands over the real view, gathered as floats; direct callers may
+            # _complex_cache_rows hands over the real view, gathered as floats; direct callers may
             # still pass the complex cache.
             if rope_cache.is_complex():
                 cache = torch.view_as_real(rope_cache)
@@ -355,7 +342,12 @@ def _complex_cache_rows(
     query: torch.Tensor,
     positions: torch.Tensor | None,
 ) -> torch.Tensor:
-    """``ComplexRoPE._reshape_cache`` for a given complex ``cache``."""
+    """Return each token's row of the complex ``cache``, shaped for query/key broadcast.
+
+    Returns:
+        Complex cache of shape ``(T, 1, dim / 2)``; under compile, its real view
+        ``(T, 1, dim)`` with each ``(cos, sin)`` pair adjacent.
+    """
     if positions is not None:
         _maybe_check_max_pos(positions, max_valid_pos=cache.shape[0] - 1)
     if torch.compiler.is_compiling():
@@ -610,18 +602,6 @@ class CosSinRoPE(RoPE):
         angles_PD = torch.cat([angles_PF, angles_PF], dim=-1)
         return torch.cat([angles_PD.cos(), angles_PD.sin()], dim=-1)
 
-    def _reshape_cache(
-        self,
-        query: torch.Tensor,
-        positions: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Return cos/sin cache shaped for query/key broadcast.
-
-        Returns:
-            Cache of shape ``(T, 1, dim * 2)``.
-        """
-        return _cos_sin_cache_rows(self.cache, query, positions)
-
     @staticmethod
     def apply_rotary_emb(
         query: torch.Tensor,
@@ -658,7 +638,11 @@ def _cos_sin_cache_rows(
     query: torch.Tensor,
     positions: torch.Tensor | None,
 ) -> torch.Tensor:
-    """``CosSinRoPE._reshape_cache`` for a given cos/sin ``cache``."""
+    """Return each token's row of the cos/sin ``cache``, shaped for query/key broadcast.
+
+    Returns:
+        Cache of shape ``(T, 1, dim * 2)``.
+    """
     if positions is not None:
         _maybe_check_max_pos(positions, max_valid_pos=cache.shape[0] - 1)
     return _reshape_for_broadcast(cache, query.shape, positions)
