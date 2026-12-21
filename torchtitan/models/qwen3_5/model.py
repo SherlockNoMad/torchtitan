@@ -104,6 +104,9 @@ def _offset_rmsnorm(
       autograd's of the float32 ops above; the weight gradient sums over all
       rows in float32.
     - Not Qwen3.5's ``ffn_norm``: ``residual_sum_and_offset_rmsnorm`` covers it.
+    - Not covered: the generator's QSA indexer decode
+      (``VLLMQSAIndexer._decode_prep``, always compiled) calls
+      ``_offset_rmsnorm_region``.
     """
     return _offset_rmsnorm_region(x_TD, weight_D, eps=eps)
 

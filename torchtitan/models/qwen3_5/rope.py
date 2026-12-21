@@ -23,7 +23,7 @@ class MRoPE(CosSinRoPE):
 
     Standard per-layer RoPE: each full-attention layer owns an ``MRoPE`` and
     applies it through ``partial_rope`` (or ``forward``), which rotate as
-    ``CosSinRoPE`` does. Only the cache rows differ (``_reshape_cache``): for
+    ``CosSinRoPE`` does. Only the cache rows differ (``_mrope_cache_rows``): for
     2D ``(num_tokens, 3)`` MRoPE positions it builds an interleaved cos/sin
     cache; for 1D ``(num_tokens,)`` text
     positions it falls back to the plain ``CosSinRoPE`` per-token lookup.
@@ -86,16 +86,6 @@ class MRoPE(CosSinRoPE):
             xq_THK, xk_THK, positions, self.cache, mrope_section=self._mrope_section
         )
 
-    def _reshape_cache(
-        self,
-        query: torch.Tensor,
-        positions: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Build a query-broadcastable cos/sin cache (``_mrope_cache_rows``)."""
-        cfg = self.config
-        assert isinstance(cfg, MRoPE.Config)
-        return _mrope_cache_rows(self.cache, query, positions, cfg.mrope_section)
-
 
 def _mrope_cache_rows(
     cache: torch.Tensor,
@@ -103,7 +93,7 @@ def _mrope_cache_rows(
     positions: torch.Tensor | None,
     mrope_section: Sequence[int],
 ) -> torch.Tensor:
-    """``MRoPE._reshape_cache`` for a given cos/sin ``cache``.
+    """Return each token's MRoPE cos/sin row, shaped for query/key broadcast.
 
     Dispatches on position rank: 2D ``(num_tokens, 3)`` MRoPE positions
     take the interleaved scatter; everything else (1D text positions or

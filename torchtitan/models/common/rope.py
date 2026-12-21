@@ -281,7 +281,10 @@ class ComplexRoPE(RoPE):
         *,
         inverse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        return _complex_rope(query, key, positions, self.cache, inverse=inverse)
+        # Traced by an enclosing compiled function (e.g. a RoPE inside another region): run
+        # the rope region, never a kernel override inside compiled code.
+        rope = _complex_rope_region if torch.compiler.is_compiling() else _complex_rope
+        return rope(query, key, positions, self.cache, inverse=inverse)
 
     def _precompute_cache(self) -> torch.Tensor:
         """Precompute complex cis values.
@@ -295,19 +298,6 @@ class ComplexRoPE(RoPE):
         angles_PF = torch.outer(positions_P, inv_freq_F).float()
         return torch.polar(torch.ones_like(angles_PF), angles_PF)  # complex64
 
-    def _reshape_cache(
-        self,
-        query: torch.Tensor,
-        positions: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Return the cache shaped for query/key broadcast.
-
-        Returns:
-            Complex cache of shape ``(T, 1, dim / 2)``; under compile, its real view
-            ``(T, 1, dim)`` with each ``(cos, sin)`` pair adjacent.
-        """
-        return _complex_cache_rows(self.cache, query, positions)
-
     @staticmethod
     def apply_rotary_emb(
         query: torch.Tensor,
@@ -320,7 +310,7 @@ class ComplexRoPE(RoPE):
         if torch.compiler.is_compiling():
             # Inductor can't compile a complex multiply, so rotate in real arithmetic: it fuses
             # with the casts, within 1 bf16 ulp of eager. Eager keeps the complex ops.
-            # _reshape_cache hands over the real view, gathered as floats; direct callers may
+            # _complex_cache_rows hands over the real view, gathered as floats; direct callers may
             # still pass the complex cache.
             if rope_cache.is_complex():
                 cache = torch.view_as_real(rope_cache)
@@ -352,7 +342,12 @@ def _complex_cache_rows(
     query: torch.Tensor,
     positions: torch.Tensor | None,
 ) -> torch.Tensor:
-    """``ComplexRoPE._reshape_cache`` for a given complex ``cache``."""
+    """Return each token's row of the complex ``cache``, shaped for query/key broadcast.
+
+    Returns:
+        Complex cache of shape ``(T, 1, dim / 2)``; under compile, its real view
+        ``(T, 1, dim)`` with each ``(cos, sin)`` pair adjacent.
+    """
     if positions is not None:
         _maybe_check_max_pos(positions, max_valid_pos=cache.shape[0] - 1)
     if torch.compiler.is_compiling():
@@ -417,14 +412,18 @@ def _complex_rope_region(
     - Backward: for each of ``query`` and ``key``, the output gradient upcast
       to float32 and rotated by the opposite angle, cast once to the input
       dtype. ``cache`` and ``positions`` get no gradient.
+    - Not covered: DeepSeek-V3's ``mla_qk`` and Muse Spark's
+      ``muse_spark_attention_qk`` call ``_complex_rope_region`` directly (map
+      those names), as does ``ComplexRoPE.forward`` traced by an enclosing
+      compiled function.
     """
     rope_cache = _complex_cache_rows(cache, query, positions)
     return ComplexRoPE.apply_rotary_emb(query, key, rope_cache, inverse=inverse)
 
 
-# Declared above the region, so an active kernel replaces it. A region that runs this
-# rotation in its own compiled body (DeepSeek-V3's mla_qk) calls _complex_rope_region
-# instead: no kernel runs inside a still-compiled region.
+# Declared above the region, so an active kernel replaces it. Compiled callers (DeepSeek-V3's
+# mla_qk, Muse Spark's attention region, ComplexRoPE.forward when traced) run
+# _complex_rope_region instead: no kernel runs inside a still-compiled region.
 _complex_rope = kernel_override("complex_rope")(_complex_rope_region)
 
 
@@ -586,7 +585,9 @@ class CosSinRoPE(RoPE):
         inverse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         # Subclasses with their own cache rows or rotation (MRoPE) override forward too.
-        return _cos_sin_rope(query, key, positions, self.cache, inverse=inverse)
+        # Traced by an enclosing compiled function: the region, as in ComplexRoPE.forward.
+        rope = _cos_sin_rope_region if torch.compiler.is_compiling() else _cos_sin_rope
+        return rope(query, key, positions, self.cache, inverse=inverse)
 
     def _precompute_cache(self) -> torch.Tensor:
         """Precompute cos/sin values.
@@ -604,18 +605,6 @@ class CosSinRoPE(RoPE):
         angles_PF = torch.outer(positions_P, inv_freq_F).float()
         angles_PD = torch.cat([angles_PF, angles_PF], dim=-1)
         return torch.cat([angles_PD.cos(), angles_PD.sin()], dim=-1)
-
-    def _reshape_cache(
-        self,
-        query: torch.Tensor,
-        positions: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Return cos/sin cache shaped for query/key broadcast.
-
-        Returns:
-            Cache of shape ``(T, 1, dim * 2)``.
-        """
-        return _cos_sin_cache_rows(self.cache, query, positions)
 
     @staticmethod
     def apply_rotary_emb(
@@ -653,7 +642,11 @@ def _cos_sin_cache_rows(
     query: torch.Tensor,
     positions: torch.Tensor | None,
 ) -> torch.Tensor:
-    """``CosSinRoPE._reshape_cache`` for a given cos/sin ``cache``."""
+    """Return each token's row of the cos/sin ``cache``, shaped for query/key broadcast.
+
+    Returns:
+        Cache of shape ``(T, 1, dim * 2)``.
+    """
     if positions is not None:
         _maybe_check_max_pos(positions, max_valid_pos=cache.shape[0] - 1)
     return _reshape_for_broadcast(cache, query.shape, positions)
@@ -662,14 +655,13 @@ def _cos_sin_cache_rows(
 # combo_kernels rotates q and k in one launch. Inductor leaves tensors over 51.2M
 # elements out, judged at compile time: a dynamic-T graph compiled at small T combines
 # q and k at every T. Disabled on ROCm: MI350X CI diverges run-to-run on gpt_oss.
-@kernel_override("cos_sin_rope")
 @local_compile(
     "rope",
     is_batch_invariant=True,
     is_bitwise=False,
     options={"combo_kernels": torch.version.hip is None},
 )
-def _cos_sin_rope(
+def _cos_sin_rope_region(
     query: torch.Tensor,
     key: torch.Tensor | None,
     positions: torch.Tensor | None,
@@ -701,9 +693,17 @@ def _cos_sin_rope(
       ``query`` and ``key``, with ``g`` the output gradient in float32 and
       ``rotate_half_t(y) = cat(y[..., R/2:], -y[..., :R/2])``, cast once to
       the input dtype. ``cache`` and ``positions`` get no gradient.
+    - Not covered: ``CosSinRoPE.forward`` traced by an enclosing compiled
+      function (DeepSeek-V3's and Muse Spark's module paths with a
+      ``CosSinRoPE``) calls ``_cos_sin_rope_region``.
     """
     rope_cache = _cos_sin_cache_rows(cache, query, positions)
     return CosSinRoPE.apply_rotary_emb(query, key, rope_cache, inverse=inverse)
+
+
+# Declared above the region, so an active kernel replaces it. Compiled callers run
+# _cos_sin_rope_region instead: no kernel runs inside a still-compiled region.
+_cos_sin_rope = kernel_override("cos_sin_rope")(_cos_sin_rope_region)
 
 
 class CosSinVisionRoPE(RoPE):
