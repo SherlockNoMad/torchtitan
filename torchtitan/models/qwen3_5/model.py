@@ -103,6 +103,7 @@ def _offset_rmsnorm(
     - Backward: the gradients of ``x_TD`` and ``weight_D`` in their dtypes,
       autograd's of the float32 ops above; the weight gradient sums over all
       rows in float32.
+    - Not Qwen3.5's ``ffn_norm``: ``residual_sum_and_offset_rmsnorm`` covers it.
     """
     return _offset_rmsnorm_region(x_TD, weight_D, eps=eps)
 
@@ -129,6 +130,7 @@ def _residual_sum_and_offset_rmsnorm(
     - Backward: the gradients of ``residual_TD`` and ``delta_TD``, each the sum
       of ``h_TD``'s output gradient and the norm's input gradient in the input
       dtype, and of ``weight_D``, summed over T in float32.
+    - Covers Qwen3.5's ``ffn_norm``, which ``offset_rmsnorm`` doesn't reach.
     """
     h_TD = residual_TD + delta_TD
     return h_TD, _offset_rmsnorm_region(h_TD, weight_D, eps=eps)
