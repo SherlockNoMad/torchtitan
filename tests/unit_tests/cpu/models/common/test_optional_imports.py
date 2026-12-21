@@ -597,6 +597,7 @@ from unittest.mock import Mock
 
 import spmd_types as spmd
 import torchtitan.models.common.attn_gym as facade
+from torchtitan.distributed import kernel_override
 from torchtitan.models.common.attention import gdn
 
 
@@ -637,6 +638,10 @@ facade._BACKEND_KERNELS.clear()
 for name in facade._EXPORTS:
     facade.__dict__.pop(name, None)
 spmd.register_local_autograd_function = Mock()
+# Reloading gdn runs its @kernel_override declarations again.
+for name, reference in list(kernel_override._DECLARED.items()):
+    if reference.__module__ == gdn.__name__:
+        del kernel_override._DECLARED[name]
 
 importlib.reload(gdn)
 

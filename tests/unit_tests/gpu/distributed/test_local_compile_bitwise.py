@@ -16,6 +16,7 @@ when one compile serves all shapes (Dynamo's automatic-dynamic recompile).
 
 import ast
 import dataclasses
+import inspect
 import types
 from collections.abc import Callable
 from pathlib import Path
@@ -36,7 +37,7 @@ from torchtitan.models.common.linear.hi_mid_lo_linear import _split_into_bf16_pi
 from torchtitan.models.qwen3_8_flash_next import (
     build_model_config as build_flash_next_config,
 )
-from torchtitan.models.qwen3_8_flash_next.embedding import NGramEmbedding
+from torchtitan.models.qwen3_8_flash_next.embedding import _ple_hash_ids
 from torchtitan.models.qwen3_8_flash_next.gdn import SplitInProjGDN
 
 
@@ -233,9 +234,15 @@ def _make_ple_hash_ids(generator) -> list[_Call]:
         positions = indices - torch.where(starts, indices, 0).cummax(0).values
         calls.append(
             _Call(
-                embedding.hash_ids,
-                (input_ids,),
-                {"document_positions_T": positions},
+                _ple_hash_ids,
+                (
+                    input_ids,
+                    positions,
+                    embedding.layer_multipliers,
+                    embedding.ngram_heads_vocab_sizes,
+                    embedding.ngram_heads_offsets,
+                ),
+                {"eos_token_id": embedding.eos_token_id},
                 label=f"T={num_tokens}",
             )
         )
@@ -269,7 +276,7 @@ _CASES = [
     ),
     _Case(_split_into_bf16_pieces, "fp32_to_bf16_split", _make_split_into_bf16_pieces),
     _Case(_mask_padded_routes, "dist_moe_padded_route_mask", _make_mask_padded_routes),
-    _Case(NGramEmbedding.hash_ids, "ple_hash_ids", _make_ple_hash_ids),
+    _Case(_ple_hash_ids, "ple_hash_ids", _make_ple_hash_ids),
 ]
 
 
@@ -326,9 +333,11 @@ def test_every_bitwise_declaration_has_a_case() -> None:
 
 
 def _eager(fn: Callable[..., Any]) -> Callable[..., Any]:
+    # unwrap, not __wrapped__: a @kernel_override above @local_compile wraps
+    # the compiled wrapper.
     if isinstance(fn, types.MethodType):
-        return types.MethodType(fn.__func__.__wrapped__, fn.__self__)
-    return fn.__wrapped__
+        return types.MethodType(inspect.unwrap(fn.__func__), fn.__self__)
+    return inspect.unwrap(fn)
 
 
 def _run(fn: Callable[..., Any], call: _Call, seed: int):
