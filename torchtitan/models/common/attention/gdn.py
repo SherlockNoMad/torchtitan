@@ -517,6 +517,7 @@ class InnerGDN(InnerAttention):
 
     # combo_kernels packs the independent decay-gate and beta-sigmoid kernels into one launch.
     @staticmethod
+    @kernel_override("gdn_gate")
     @local_compile(
         "gdn_gate",
         is_batch_invariant=True,
@@ -529,7 +530,20 @@ class InnerGDN(InnerAttention):
         A_log_H: torch.Tensor,
         dt_bias_H: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Fuse the decay ``g_TH`` and the update gate ``beta_TH``."""
+        """Fuse the decay ``g_TH`` and the update gate ``beta_TH``.
+
+        Kernel contract (H = local value heads):
+
+        - Inputs: ``a_TH`` and ``b_TH`` ``[T, H]``, the decay and update-gate
+          projections (contiguous copies from the in_proj split), bf16 in
+          mixed-precision training; ``A_log_H`` and ``dt_bias_H`` ``[H]``,
+          parameters in float32 or bf16 depending on the flavor.
+        - Outputs: ``g_TH = -exp(A_log_H.float()) * softplus(a_TH.float() +
+          dt_bias_H)`` ``[T, H]`` in float32, and ``beta_TH = sigmoid(b_TH)``
+          ``[T, H]`` in ``b_TH``'s dtype.
+        - Backward: the gradients of all four inputs, each in its input's
+          dtype; those of ``A_log_H`` and ``dt_bias_H`` sum over tokens.
+        """
         g_TH = -torch.exp(A_log_H.float()) * F.softplus(a_TH.float() + dt_bias_H)
         beta_TH = torch.sigmoid(b_TH)
         return g_TH, beta_TH
