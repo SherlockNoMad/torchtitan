@@ -128,7 +128,14 @@ class MRoPE(Qwen35MRoPE):
         *,
         inverse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        return _qwen3_8_flash_next_rope(
+        # Traced by an enclosing compiled function (the generator's QSA indexer decode):
+        # run the rope region, never the kernel override inside compiled code.
+        rope = (
+            _qwen3_8_flash_next_rope_region
+            if torch.compiler.is_compiling()
+            else _qwen3_8_flash_next_rope
+        )
+        return rope(
             query,
             key,
             positions,
@@ -225,9 +232,9 @@ def _qwen3_8_flash_next_rope_region(
     return MRoPE.apply_rotary_emb(query, key, rope_cache, inverse=inverse)
 
 
-# Declared above the region, so an active kernel replaces it. The partial_rope region
-# calls _qwen3_8_flash_next_rope_region instead: no kernel runs inside a still-compiled
-# region.
+# Declared above the region, so an active kernel replaces it. Compiled callers (the
+# partial_rope region, MRoPE.forward when traced) run _qwen3_8_flash_next_rope_region
+# instead: no kernel runs inside a still-compiled region.
 _qwen3_8_flash_next_rope = kernel_override("qwen3_8_flash_next_rope")(
     _qwen3_8_flash_next_rope_region
 )

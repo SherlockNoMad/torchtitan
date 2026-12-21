@@ -414,6 +414,8 @@ class MuseSparkAttention(GQAttention):
             )
 
         if self.rope is not None:
+            # Traced in this region, the RoPE modules' forwards run their rope region, never
+            # a kernel override.
             query_TNH, key_TKH = self.rope(query_TNH, key_TKH, positions)
         return query_TNH, key_TKH, value_TKH
 

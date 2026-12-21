@@ -281,7 +281,10 @@ class ComplexRoPE(RoPE):
         *,
         inverse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        return _complex_rope(query, key, positions, self.cache, inverse=inverse)
+        # Traced by an enclosing compiled function (e.g. a RoPE inside another region): run
+        # the rope region, never a kernel override inside compiled code.
+        rope = _complex_rope_region if torch.compiler.is_compiling() else _complex_rope
+        return rope(query, key, positions, self.cache, inverse=inverse)
 
     def _precompute_cache(self) -> torch.Tensor:
         """Precompute complex cis values.
@@ -422,9 +425,9 @@ def _complex_rope_region(
     return ComplexRoPE.apply_rotary_emb(query, key, rope_cache, inverse=inverse)
 
 
-# Declared above the region, so an active kernel replaces it. A region that runs this
-# rotation in its own compiled body (DeepSeek-V3's mla_qk) calls _complex_rope_region
-# instead: no kernel runs inside a still-compiled region.
+# Declared above the region, so an active kernel replaces it. Compiled callers (DeepSeek-V3's
+# mla_qk, Muse Spark's attention region, ComplexRoPE.forward when traced) run
+# _complex_rope_region instead: no kernel runs inside a still-compiled region.
 _complex_rope = kernel_override("complex_rope")(_complex_rope_region)
 
 
@@ -586,7 +589,9 @@ class CosSinRoPE(RoPE):
         inverse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         # Subclasses with their own cache rows or rotation (MRoPE) override forward too.
-        return _cos_sin_rope(query, key, positions, self.cache, inverse=inverse)
+        # Traced by an enclosing compiled function: the region, as in ComplexRoPE.forward.
+        rope = _cos_sin_rope_region if torch.compiler.is_compiling() else _cos_sin_rope
+        return rope(query, key, positions, self.cache, inverse=inverse)
 
     def _precompute_cache(self) -> torch.Tensor:
         """Precompute cos/sin values.
@@ -662,14 +667,13 @@ def _cos_sin_cache_rows(
 # combo_kernels rotates q and k in one launch. Inductor leaves tensors over 51.2M
 # elements out, judged at compile time: a dynamic-T graph compiled at small T combines
 # q and k at every T. Disabled on ROCm: MI350X CI diverges run-to-run on gpt_oss.
-@kernel_override("cos_sin_rope")
 @local_compile(
     "rope",
     is_batch_invariant=True,
     is_bitwise=False,
     options={"combo_kernels": torch.version.hip is None},
 )
-def _cos_sin_rope(
+def _cos_sin_rope_region(
     query: torch.Tensor,
     key: torch.Tensor | None,
     positions: torch.Tensor | None,
@@ -704,6 +708,11 @@ def _cos_sin_rope(
     """
     rope_cache = _cos_sin_cache_rows(cache, query, positions)
     return CosSinRoPE.apply_rotary_emb(query, key, rope_cache, inverse=inverse)
+
+
+# Declared above the region, so an active kernel replaces it. Compiled callers run
+# _cos_sin_rope_region instead: no kernel runs inside a still-compiled region.
+_cos_sin_rope = kernel_override("cos_sin_rope")(_cos_sin_rope_region)
 
 
 class CosSinVisionRoPE(RoPE):

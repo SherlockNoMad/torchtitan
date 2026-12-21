@@ -213,6 +213,8 @@ class DeepSeekMLAAttention(Attention):
         q_nope, q_pe = torch.split(
             q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
         )
+        # Traced in this region, the RoPE modules' forwards run their rope region, never a
+        # kernel override.
         q_pe, k_pe = self.rope(q_pe, k_pe, positions)
         return torch.cat([q_nope, q_pe], dim=-1), k_pe
 
