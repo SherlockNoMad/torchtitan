@@ -6,6 +6,7 @@
 
 """Flash-Next normalization conventions and rounding boundaries."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -84,6 +85,24 @@ class GroupedOffsetRMSNorm(OffsetRMSNorm):
         )
 
 
+def _apply_input_dtype_gated_rmsnorm(
+    x_THV: torch.Tensor,
+    gate_THV: torch.Tensor,
+    weight_V: torch.Tensor,
+    activation: Callable[[torch.Tensor], torch.Tensor],
+    *,
+    eps: float,
+) -> torch.Tensor:
+    """``InputDtypeGatedRMSNorm``'s math; its callers hold the ``gated_rmsnorm`` region.
+
+    The unweighted float32 RMSNorm rounded to ``x_THV``'s dtype, times
+    ``weight_V`` in that dtype, times ``activation(gate_THV.float())``, cast back.
+    """
+    normalized_THV = F.rms_norm(x_THV.float(), (x_THV.shape[-1],), eps=eps)
+    normalized_THV = normalized_THV.to(x_THV.dtype) * weight_V
+    return (normalized_THV * activation(gate_THV.float())).to(x_THV.dtype)
+
+
 @kernel_override("input_dtype_sigmoid_gated_rmsnorm")
 @local_compile("gated_rmsnorm", is_batch_invariant=False, is_bitwise=False)
 def _input_dtype_sigmoid_gated_rmsnorm(
@@ -108,9 +127,9 @@ def _input_dtype_sigmoid_gated_rmsnorm(
       their dtypes, autograd's of the ops above; the weight gradient reduces
       over T and H as autograd does for the ``x_THV``-dtype product.
     """
-    normalized_THV = F.rms_norm(x_THV.float(), (x_THV.shape[-1],), eps=eps)
-    normalized_THV = normalized_THV.to(x_THV.dtype) * weight_V
-    return (normalized_THV * torch.sigmoid(gate_THV.float())).to(x_THV.dtype)
+    return _apply_input_dtype_gated_rmsnorm(
+        x_THV, gate_THV, weight_V, torch.sigmoid, eps=eps
+    )
 
 
 class InputDtypeGatedRMSNorm(GatedRMSNorm):
@@ -126,8 +145,9 @@ class InputDtypeGatedRMSNorm(GatedRMSNorm):
         pass
 
     def forward(self, input: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-        # Exact type: a subclass may compute another activation.
-        if type(self.activation_fn) is Sigmoid:
+        # Exact types: a subclass of this norm (one that overrides only
+        # _gated_rmsnorm) or of the activation may compute something else.
+        if type(self) is InputDtypeGatedRMSNorm and type(self.activation_fn) is Sigmoid:
             return _input_dtype_sigmoid_gated_rmsnorm(
                 input, gate, self.weight, eps=self.eps
             )
@@ -135,11 +155,6 @@ class InputDtypeGatedRMSNorm(GatedRMSNorm):
 
     @local_compile("gated_rmsnorm", is_batch_invariant=False, is_bitwise=False)
     def _gated_rmsnorm(self, input: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-        input_THD, gate_THD = input, gate
-        normalized_THD = F.rms_norm(
-            input_THD.float(), (input_THD.shape[-1],), eps=self.eps
-        )
-        normalized_THD = normalized_THD.to(input_THD.dtype) * self.weight
-        return (normalized_THD * self.activation_fn(gate_THD.float())).to(
-            input_THD.dtype
+        return _apply_input_dtype_gated_rmsnorm(
+            input, gate, self.weight, self.activation_fn, eps=self.eps
         )
