@@ -346,6 +346,15 @@ class NGramEmbedding(Module):
         return embedding_TNE.flatten(-2)
 
 
+def _grouped_norm_region(
+    norm: GroupedOffsetRMSNorm, x_TC: torch.Tensor
+) -> torch.Tensor:
+    """``norm(x_TC)``, run as its ``offset_rmsnorm`` region without its override."""
+    return _grouped_offset_rmsnorm_region(
+        x_TC, norm.weight, group_size=norm.group_size, eps=norm.eps
+    )
+
+
 def _gate_score(key_TSD: torch.Tensor, query_TSD: torch.Tensor) -> torch.Tensor:
     return (key_TSD * query_TSD).sum(-1) * key_TSD.shape[-1] ** -0.5
 
@@ -546,16 +555,22 @@ class PLELayer(Module):
             eps=eps,
         )
 
+    # The generator runs gate_score and gate_apply in its own ple_gate regions, so
+    # they call the norms' region, not the grouped_offset_rmsnorm override.
     def gate_score(self, key_TC: torch.Tensor, x_TC: torch.Tensor) -> torch.Tensor:
-        key_TSD = self.norm_key(key_TC).unflatten(-1, (self.num_streams, self.dim))
-        query_TSD = self.norm_query(x_TC).unflatten(-1, (self.num_streams, self.dim))
+        key_TSD = _grouped_norm_region(self.norm_key, key_TC).unflatten(
+            -1, (self.num_streams, self.dim)
+        )
+        query_TSD = _grouped_norm_region(self.norm_query, x_TC).unflatten(
+            -1, (self.num_streams, self.dim)
+        )
         return _gate_score(key_TSD, query_TSD)
 
     def gate_apply(
         self, score_TS: torch.Tensor, value_TD: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         gated_TC = _gated_values(score_TS, value_TD)
-        return gated_TC, self.norm_conv(gated_TC)
+        return gated_TC, _grouped_norm_region(self.norm_conv, gated_TC)
 
     def _conv(
         self,
