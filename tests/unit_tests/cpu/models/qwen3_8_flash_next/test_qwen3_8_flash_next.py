@@ -238,15 +238,17 @@ def test_ple_dilated_convolution_and_gradients_respect_documents(config):
     padding = torch.zeros(22, dtype=torch.bool)
     padding[9:11] = True
     captured = []
-    handle = ple.norm_conv.register_forward_hook(
-        lambda module, args, output: captured.append(
-            (args[0].detach(), output.detach())
+    gate = ple.gate
+
+    def capture_gate(*args):
+        gated_TC, normed_TC = gate(*args)
+        captured.append((gated_TC.detach(), normed_TC.detach()))
+        return gated_TC, normed_TC
+
+    with mock.patch.object(ple, "gate", capture_gate):
+        actual = ple(
+            x, input_ids_T=ids, document_positions_T=positions, padding_mask_T=padding
         )
-    )
-    actual = ple(
-        x, input_ids_T=ids, document_positions_T=positions, padding_mask_T=padding
-    )
-    handle.remove()
     # Batched Conv1d independently checks tap order and dilation within each document.
     with torch.no_grad():
         gated, normed = (tensor * ~padding[:, None] for tensor in captured[0])
