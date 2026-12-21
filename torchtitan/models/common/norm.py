@@ -6,6 +6,7 @@
 
 """Shared normalization modules."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -19,6 +20,29 @@ from torchtitan.models.common.activation import Sigmoid, SiLU, UnaryActivationFn
 from torchtitan.models.common.nn_modules import RMSNorm
 
 # T = tokens, D = model dimension, H = heads, V = value head dimension.
+
+
+def _apply_gated_rmsnorm(
+    x_THV: torch.Tensor,
+    gate_THV: torch.Tensor,
+    weight_V: torch.Tensor,
+    activation: Callable[[torch.Tensor], torch.Tensor],
+    *,
+    eps: float,
+) -> torch.Tensor:
+    """``GatedRMSNorm``'s math: ``rms_norm(x_THV, weight_V) * activation(gate_THV)``.
+
+    In float32, cast back to ``x_THV``'s dtype. Its callers hold the
+    ``gated_rmsnorm`` region.
+    """
+    input_dtype = x_THV.dtype
+    normalized = F.rms_norm(
+        x_THV.float(),
+        (x_THV.shape[-1],),
+        weight_V.float(),
+        eps,
+    )
+    return (normalized * activation(gate_THV.float())).to(input_dtype)
 
 
 @kernel_override("sigmoid_gated_rmsnorm")
@@ -43,14 +67,7 @@ def _sigmoid_gated_rmsnorm(
       their dtypes, autograd's of the float32 ops above; the weight gradient
       sums over T and H in float32.
     """
-    input_dtype = x_THV.dtype
-    normalized = F.rms_norm(
-        x_THV.float(),
-        (x_THV.shape[-1],),
-        weight_V.float(),
-        eps,
-    )
-    return (normalized * torch.sigmoid(gate_THV.float())).to(input_dtype)
+    return _apply_gated_rmsnorm(x_THV, gate_THV, weight_V, torch.sigmoid, eps=eps)
 
 
 @kernel_override("silu_gated_rmsnorm")
@@ -77,14 +94,7 @@ def _silu_gated_rmsnorm(
       their dtypes, autograd's of the float32 ops above; the weight gradient
       sums over T and H in float32.
     """
-    input_dtype = x_THV.dtype
-    normalized = F.rms_norm(
-        x_THV.float(),
-        (x_THV.shape[-1],),
-        weight_V.float(),
-        eps,
-    )
-    return (normalized * F.silu(gate_THV.float())).to(input_dtype)
+    return _apply_gated_rmsnorm(x_THV, gate_THV, weight_V, F.silu, eps=eps)
 
 
 class GatedRMSNorm(Module):
@@ -126,14 +136,9 @@ class GatedRMSNorm(Module):
         input: torch.Tensor,
         gate: torch.Tensor,
     ) -> torch.Tensor:
-        input_dtype = input.dtype
-        normalized = F.rms_norm(
-            input.float(),
-            (input.shape[-1],),
-            self.weight.float(),
-            self.eps,
+        return _apply_gated_rmsnorm(
+            input, gate, self.weight, self.activation_fn, eps=self.eps
         )
-        return (normalized * self.activation_fn(gate.float())).to(input_dtype)
 
 
 @kernel_override("residual_sum_and_rmsnorm")
