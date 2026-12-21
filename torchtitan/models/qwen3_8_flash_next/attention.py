@@ -124,7 +124,7 @@ class MRoPE(Qwen35MRoPE):
         *,
         inverse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        return _qwen3_8_flash_next_rope_region(
+        return _qwen3_8_flash_next_rope(
             query,
             key,
             positions,
@@ -174,9 +174,42 @@ def _qwen3_8_flash_next_rope_region(
     inverse: bool = False,
     mrope_section: Sequence[int],
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """``MRoPE.forward``, with the module's ``cache`` buffer passed in."""
+    """Rotate the query (and key) by Flash Next's MRoPE in the activation dtype.
+
+    ``MRoPE.forward``, with the module's ``cache`` buffer passed in.
+
+    Kernel contract (``qwen3_8_flash_next_rope``), with ``F`` the rotary width:
+
+    - ``query``: ``[T, H, F]`` (bf16 in training), ``H`` the rank-local heads
+      (or a single head: the indexer's pooled block keys); it may be a
+      strided view. ``key``: ``[T, H_kv, F]`` in the same dtype, or ``None``.
+    - ``positions``: int64 ``[T]`` text positions, int64 ``[T, 3]``
+      (temporal, height, width) positions, or ``None`` for ``0 .. T-1``.
+    - ``cache``: float32 ``[max_context_length, 2 * F]``, each position's
+      ``cos`` then ``sin`` (each frequency twice); it does not require grad.
+    - ``mrope_section``: how many of the ``F / 2`` frequencies follow each of
+      the temporal, height and width positions.
+    - Each token's ``cos``, ``sin`` row is the cache row at its position;
+      with ``[T, 3]`` positions, the row at the temporal position with the
+      interleaved height and width columns taken from the rows at those
+      positions. ``cos`` and ``sin`` are cast to the input dtype first.
+    - Each of ``query`` and ``key`` becomes
+      ``x * cos + cat(-x[..., F/2:], x[..., :F/2]) * sin``, every op in the
+      input dtype (no float32 upcast).
+    - Returns ``out_query`` if ``key`` is ``None``, else
+      ``(out_query, out_key)``. ``inverse=True`` raises
+      ``NotImplementedError``.
+    - Backward: autograd of those input-dtype ops for ``query`` and ``key``;
+      ``cache`` and ``positions`` get no gradient.
+    """
     rope_cache = _mrope_cache_rows(cache, query, positions, mrope_section)
     return MRoPE.apply_rotary_emb(query, key, rope_cache, inverse=inverse)
+
+
+# Declared above the region, so an active kernel replaces it.
+_qwen3_8_flash_next_rope = kernel_override("qwen3_8_flash_next_rope")(
+    _qwen3_8_flash_next_rope_region
+)
 
 
 @local_compile("indexer_scores", is_batch_invariant=True, is_bitwise=False)
