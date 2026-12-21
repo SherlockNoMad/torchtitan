@@ -51,6 +51,7 @@ from torchtitan.models.common.multimodal import (
     MultimodalModel,
 )
 from torchtitan.models.common.nn_modules import RMSNorm
+from torchtitan.models.common.rope import _complex_rope_region, ComplexRoPE
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
 
 from torchtitan.models.muse_spark.audio_encoder import MuseSparkAudioEncoder
@@ -248,6 +249,122 @@ class MuseSparkAttention(GQAttention):
         output_TD = self.wo(output_TO)
         return output_TD
 
+    def _prepare_query_key_value(
+        self,
+        qkv: torch.Tensor,
+        positions: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Split qkv and return q, k, v as attention reads them.
+
+        Every flavor's q/k norms are weightless RMSNorms over each head and its
+        RoPE a ``ComplexRoPE`` or none: those run ``_attention_qk``. Other
+        norms and RoPEs run the modules (``_prepare_with_modules``).
+        """
+        q_norm, k_norm, rope = self.q_norm, self.k_norm, self.rope
+        head_dim = self.qkv_linear.head_dim
+        if (
+            q_norm is not None
+            and k_norm is not None
+            and q_norm.weight is None
+            and k_norm.weight is None
+            and q_norm.normalized_shape == k_norm.normalized_shape == (head_dim,)
+            and q_norm.eps is not None
+            and q_norm.eps == k_norm.eps
+            and (rope is None or type(rope) is ComplexRoPE)
+        ):
+            return MuseSparkAttention._attention_qk(
+                qkv,
+                positions,
+                None if rope is None else rope.cache,
+                heads_per_kv=self.qkv_linear.heads_per_kv,
+                head_dim=head_dim,
+                norm_eps=q_norm.eps,
+                scale_query_by=self.scale_query_by,
+                position_temperature_floor_scale=self.position_temperature_floor_scale,
+                position_temperature_query_scale=self.position_temperature_query_scale,
+            )
+        return self._prepare_with_modules(qkv, positions)
+
+    # The region and options of _prepare_with_modules (see the comments there).
+    @staticmethod
+    @kernel_override("muse_spark_attention_qk")
+    @local_compile(
+        "muse_spark_attention_qk",
+        is_batch_invariant=False,
+        is_bitwise=False,
+        recompile_limit=16,
+        options={"triton.autotune_pointwise": False, "combo_kernels": True},
+    )
+    def _attention_qk(
+        qkv: torch.Tensor,
+        positions: torch.Tensor | None,
+        cache: torch.Tensor | None,
+        *,
+        heads_per_kv: int,
+        head_dim: int,
+        norm_eps: float,
+        scale_query_by: float,
+        position_temperature_floor_scale: float | None,
+        position_temperature_query_scale: float | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Split qkv, norm and scale the query and key, and rotate them.
+
+        ``_prepare_with_modules`` with weightless q/k RMSNorms and a
+        ``ComplexRoPE`` (its ``cache``) or none.
+
+        Kernel contract (``muse_spark_attention_qk``), with ``N`` the local
+        query heads, ``K`` the local KV heads, ``G = heads_per_kv`` and
+        ``H = head_dim``:
+
+        - ``qkv``: the fused ``wqkv`` output ``[T, K * (G + 2) * H]`` (bf16 in
+          training): per KV head, its ``G`` query heads, its key, then its
+          value. ``positions``: int64 ``[T]``, or ``None`` for ``0 .. T-1``.
+          ``cache``: ``ComplexRoPE``'s complex64 ``[max_context_length, H / 2]``
+          (it does not require grad), or ``None`` on layers without RoPE.
+        - The query, key and value are split out of ``qkv`` and made
+          contiguous. The query becomes
+          ``rms_norm(query, (H,), None, norm_eps) * scale_query_by`` and the
+          key ``rms_norm(key, (H,), None, norm_eps)``, each op rounding to the
+          input dtype (``rms_norm`` reduces in float32).
+        - With both temperature scales given, the query is multiplied by the
+          float32 ``max(1, log((positions + 1) / floor_scale) * query_scale
+          + 1)`` per token and cast back to its dtype; it needs ``positions``.
+        - With a ``cache``, the query and key are rotated as ``complex_rope``
+          (``common/rope.py``) does.
+        - Returns contiguous ``(query [T, N, H], key [T, K, H], value [T, K, H])``
+          in ``qkv``'s dtype.
+        - Backward: the gradient of ``qkv`` through those ops; ``positions``
+          and ``cache`` get no gradient.
+        """
+        # The q/k copies fuse into the norms, and the norm backward writes the qkv grad
+        # directly.
+        query_TNH, key_TKH, value_TKH = _split_qkv(
+            qkv, heads_per_kv=heads_per_kv, head_dim=head_dim
+        )
+        query_TNH = F.rms_norm(query_TNH, (head_dim,), None, norm_eps) * scale_query_by
+        key_TKH = F.rms_norm(key_TKH, (head_dim,), None, norm_eps)
+
+        floor_scale = position_temperature_floor_scale
+        query_scale = position_temperature_query_scale
+        if floor_scale is not None and query_scale is not None:
+            if positions is None:
+                raise ValueError(
+                    "positions are required for attention temperature tuning"
+                )
+            temperature_T = (
+                torch.log((positions.float() + 1.0) / floor_scale) * query_scale + 1.0
+            ).clamp_min(1.0)
+            query_TNH = (query_TNH * temperature_T.reshape(-1, 1, 1)).to(
+                query_TNH.dtype
+            )
+
+        if cache is not None:
+            # The rope region without the complex_rope override, which this one covers.
+            query_TNH, key_TKH = _complex_rope_region(
+                query_TNH, key_TKH, positions, cache
+            )
+        return query_TNH, key_TKH, value_TKH
+
     # Limit 16: RoPE and no-RoPE layers share this region and use 8 graphs, exactly the default limit.
     # No pointwise autotuning, as in ComplexRoPE.forward: RoPE is inlined here, so this region's options apply.
     # combo_kernels launches the independent q-norm, k-norm and v-copy kernels together.
@@ -258,7 +375,7 @@ class MuseSparkAttention(GQAttention):
         recompile_limit=16,
         options={"triton.autotune_pointwise": False, "combo_kernels": True},
     )
-    def _prepare_query_key_value(
+    def _prepare_with_modules(
         self,
         qkv: torch.Tensor,
         positions: torch.Tensor | None,

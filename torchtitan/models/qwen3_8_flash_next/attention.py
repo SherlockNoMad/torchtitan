@@ -6,7 +6,7 @@
 
 """Qwen Sparse Attention with complete-block selection and indexer distillation."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import cast, NamedTuple
 
@@ -34,7 +34,11 @@ from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.decoder_sharding import token_id_placement
 from torchtitan.models.common.linear import maybe_gather_tp_input
 from torchtitan.models.qwen3_5.model import OffsetRMSNorm, Qwen35Attention
-from torchtitan.models.qwen3_5.rope import MRoPE as Qwen35MRoPE
+from torchtitan.models.qwen3_5.rope import (
+    _mrope_cache_rows,
+    _rotate_leading_channels,
+    MRoPE as Qwen35MRoPE,
+)
 
 from torchtitan.tools.utils import has_cuda_capability
 
@@ -116,6 +120,38 @@ class MRoPE(Qwen35MRoPE):
     class Config(Qwen35MRoPE.Config):
         pass
 
+    def forward(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
+        *,
+        inverse: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        return _qwen3_8_flash_next_rope(
+            query,
+            key,
+            positions,
+            self.cache,
+            inverse=inverse,
+            mrope_section=self._mrope_section,
+        )
+
+    def partial_rope(
+        self,
+        query_THK: torch.Tensor,
+        key_THK: torch.Tensor,
+        positions: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Apply RoPE to the first ``dim`` channels of each head; keep the rest."""
+        return _qwen3_8_flash_next_partial_rope(
+            query_THK,
+            key_THK,
+            positions,
+            self.cache,
+            mrope_section=self._mrope_section,
+        )
+
     @staticmethod
     def apply_rotary_emb(
         query: torch.Tensor,
@@ -139,6 +175,106 @@ class MRoPE(Qwen35MRoPE):
 
         query_THF = rotate(query)
         return query_THF if key is None else (query_THF, rotate(key))
+
+
+# The rope region with CosSinRoPE's options (see _cos_sin_rope in common/rope.py).
+@local_compile(
+    "rope",
+    is_batch_invariant=True,
+    is_bitwise=False,
+    options={"combo_kernels": torch.version.hip is None},
+)
+def _qwen3_8_flash_next_rope_region(
+    query: torch.Tensor,
+    key: torch.Tensor | None,
+    positions: torch.Tensor | None,
+    cache: torch.Tensor,
+    *,
+    inverse: bool = False,
+    mrope_section: Sequence[int],
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Rotate the query (and key) by Flash Next's MRoPE in the activation dtype.
+
+    ``MRoPE.forward``, with the module's ``cache`` buffer passed in.
+
+    Kernel contract (``qwen3_8_flash_next_rope``), with ``F`` the rotary width:
+
+    - ``query``: ``[T, H, F]`` (bf16 in training), ``H`` the rank-local heads
+      (or a single head: the indexer's pooled block keys); it may be a
+      strided view. ``key``: ``[T, H_kv, F]`` in the same dtype, or ``None``.
+    - ``positions``: int64 ``[T]`` text positions, int64 ``[T, 3]``
+      (temporal, height, width) positions, or ``None`` for ``0 .. T-1``.
+    - ``cache``: float32 ``[max_context_length, 2 * F]``, each position's
+      ``cos`` then ``sin`` (each frequency twice); it does not require grad.
+    - ``mrope_section``: how many of the ``F / 2`` frequencies follow each of
+      the temporal, height and width positions.
+    - Each token's ``cos``, ``sin`` row is the cache row at its position;
+      with ``[T, 3]`` positions, the row at the temporal position with the
+      interleaved height and width columns taken from the rows at those
+      positions. ``cos`` and ``sin`` are cast to the input dtype first.
+    - Each of ``query`` and ``key`` becomes
+      ``x * cos + cat(-x[..., F/2:], x[..., :F/2]) * sin``, every op in the
+      input dtype (no float32 upcast).
+    - Returns ``out_query`` if ``key`` is ``None``, else
+      ``(out_query, out_key)``. ``inverse=True`` raises
+      ``NotImplementedError``.
+    - Backward: autograd of those input-dtype ops for ``query`` and ``key``;
+      ``cache`` and ``positions`` get no gradient.
+    """
+    rope_cache = _mrope_cache_rows(cache, query, positions, mrope_section)
+    return MRoPE.apply_rotary_emb(query, key, rope_cache, inverse=inverse)
+
+
+# Declared above the region, so an active kernel replaces it. The partial_rope region
+# calls _qwen3_8_flash_next_rope_region instead: no kernel runs inside a still-compiled
+# region.
+_qwen3_8_flash_next_rope = kernel_override("qwen3_8_flash_next_rope")(
+    _qwen3_8_flash_next_rope_region
+)
+
+
+# TODO: enable combo_kernels once Inductor checks its 51.2M-element limit at
+# runtime instead of the compile-time size hint (dynamic T regresses prefill).
+@kernel_override("qwen3_8_flash_next_partial_rope")
+@local_compile("partial_rope", is_batch_invariant=True, is_bitwise=False)
+def _qwen3_8_flash_next_partial_rope(
+    query_THK: torch.Tensor,
+    key_THK: torch.Tensor,
+    positions: torch.Tensor | None,
+    cache: torch.Tensor,
+    *,
+    mrope_section: Sequence[int],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rotate the first ``F`` channels of each query and key head with ``MRoPE``.
+
+    ``Qwen35Attention._partial_rope`` for Flash Next's ``MRoPE``: Qwen3.5's
+    partial RoPE (``partial_rope``) with the rotation of
+    ``_qwen3_8_flash_next_rope``.
+
+    Kernel contract (``qwen3_8_flash_next_partial_rope``), with ``K`` the head
+    dim and ``F`` the rotary width (``cache.shape[-1] // 2``, the attention's
+    ``rotary_dim``):
+
+    - ``query_THK``: ``[T, H, K]`` and ``key_THK``: ``[T, H_kv, K]`` (bf16 in
+      training), rank-local heads.
+    - ``positions``, ``cache``, ``mrope_section``: as
+      ``_qwen3_8_flash_next_rope``.
+    - Channels ``[F, K)`` are copied; channels ``[0, F)`` of each head are
+      rotated as ``_qwen3_8_flash_next_rope`` does, in the input dtype.
+    - Returns the contiguous ``(query_THK, key_THK)`` in the input dtypes.
+    - Backward: copied channels pass the output gradient through; rotated
+      channels get the backward of ``_qwen3_8_flash_next_rope``. ``cache``
+      and ``positions`` get no gradient.
+    """
+    # The rope region without the qwen3_8_flash_next_rope override, which this one covers.
+    return _rotate_leading_channels(
+        query_THK,
+        key_THK,
+        positions,
+        cache,
+        rope=_qwen3_8_flash_next_rope_region,
+        mrope_section=mrope_section,
+    )
 
 
 @kernel_override("qsa_selected_block_scores")

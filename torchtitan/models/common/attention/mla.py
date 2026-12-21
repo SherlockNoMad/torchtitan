@@ -13,6 +13,7 @@ import spmd_types as spmd
 import torch
 import torch_remat as remat
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.models.common.linear import Linear
 
@@ -36,13 +37,30 @@ __all__ = [
 # P = packed per-head KV channels (N + V)
 
 
+@kernel_override("mla_kv")
 @local_compile("mla_kv", is_batch_invariant=True, is_bitwise=False)
 def materialize_mla_kv(
     q_THK: torch.Tensor,
     kv_THP: torch.Tensor,
     k_shared_TR: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Materialize per-head K/V from packed KV and a shared key."""
+    """Materialize per-head K/V from packed KV and a shared key.
+
+    Kernel contract (``mla_kv``):
+
+    - Inputs: ``q_THK`` ``[T, H, K]``, of which only the width ``K = N + R``
+      is read; ``kv_THP`` ``[T, H, P]``, the up-projected packed KV, each
+      head's ``N`` nope key columns then its ``V = P - N`` value columns;
+      ``k_shared_TR`` ``[T, R]``, the rope key shared by all heads. bf16 in
+      mixed-precision training, rank-local heads; under context parallelism
+      ``kv_THP`` and ``k_shared_TR`` may arrive as async collective outputs.
+    - Outputs: ``k_THK`` ``[T, H, K]``, contiguous: each head's nope key
+      columns, then ``k_shared_TR``, copied; and ``v_THV`` ``[T, H, V]``, the
+      value columns of ``kv_THP`` (a view of it in the reference).
+    - Backward: copies only. ``kv_THP`` gets the key and value gradients in
+      their columns; ``k_shared_TR`` gets the key gradient of its columns
+      summed over heads; ``q_THK`` gets no gradient.
+    """
     nope_head_dim = q_THK.shape[-1] - k_shared_TR.shape[-1]
     value_head_dim = kv_THP.shape[-1] - nope_head_dim
     k_nope_THN, v_THV = torch.split(kv_THP, [nope_head_dim, value_head_dim], dim=-1)

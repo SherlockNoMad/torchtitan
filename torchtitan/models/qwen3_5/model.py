@@ -268,30 +268,21 @@ class Qwen35Attention(Attention):
         """
         return (out_THV * torch.sigmoid(gate_THV)).reshape(out_THV.shape[0], -1)
 
-    # TODO: consider moving this to rope directly.
-    # TODO: enable combo_kernels once Inductor checks its 51.2M-element limit at
-    # runtime instead of the compile-time size hint (dynamic T regresses prefill).
-    @local_compile("partial_rope", is_batch_invariant=True, is_bitwise=False)
     def _partial_rope(
         self,
         xq_THK: torch.Tensor,
         xk_THK: torch.Tensor,
         positions: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Apply RoPE to the first ``rotary_dim`` channels of each head; keep the rest."""
+        """Apply RoPE to the first ``rotary_dim`` channels of each head; keep the rest.
+
+        Each RoPE variant runs its own ``partial_rope`` region: Qwen3.5's
+        ``MRoPE`` and Qwen3.8 Flash Next's rotate in different dtypes.
+        """
         assert self.rotary_dim <= self.head_dim
-        xq_THR, xq_THP = (
-            xq_THK[..., : self.rotary_dim],
-            xq_THK[..., self.rotary_dim :],
-        )
-        xk_THR, xk_THP = (
-            xk_THK[..., : self.rotary_dim],
-            xk_THK[..., self.rotary_dim :],
-        )
-        xq_THR, xk_THR = self.rope(xq_THR, xk_THR, positions)
-        xq_THK = torch.cat([xq_THR, xq_THP], dim=-1)
-        xk_THK = torch.cat([xk_THR, xk_THP], dim=-1)
-        return xq_THK, xk_THK
+        # partial_rope rotates the cache's width: rope.config.dim channels.
+        assert self.rope.config.dim == self.rotary_dim
+        return self.rope.partial_rope(xq_THK, xk_THK, positions)
 
 
 class Qwen35TransformerBlock(TransformerBlock):
