@@ -577,15 +577,6 @@ class CosSinRoPE(RoPE):
     class Config(RoPE.Config):
         pass
 
-    # combo_kernels rotates q and k in one launch. Inductor leaves tensors over 51.2M
-    # elements out, judged at compile time: a dynamic-T graph compiled at small T combines
-    # q and k at every T. Disabled on ROCm: MI350X CI diverges run-to-run on gpt_oss.
-    @local_compile(
-        "rope",
-        is_batch_invariant=True,
-        is_bitwise=False,
-        options={"combo_kernels": torch.version.hip is None},
-    )
     def forward(
         self,
         query: torch.Tensor,
@@ -594,7 +585,8 @@ class CosSinRoPE(RoPE):
         *,
         inverse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        return super().forward(query, key, positions, inverse=inverse)
+        # Subclasses with their own cache rows or rotation (MRoPE) override forward too.
+        return _cos_sin_rope(query, key, positions, self.cache, inverse=inverse)
 
     def _precompute_cache(self) -> torch.Tensor:
         """Precompute cos/sin values.
@@ -623,9 +615,7 @@ class CosSinRoPE(RoPE):
         Returns:
             Cache of shape ``(T, 1, dim * 2)``.
         """
-        if positions is not None:
-            _maybe_check_max_pos(positions, max_valid_pos=self.cache.shape[0] - 1)
-        return _reshape_for_broadcast(self.cache, query.shape, positions)
+        return _cos_sin_cache_rows(self.cache, query, positions)
 
     @staticmethod
     def apply_rotary_emb(
@@ -656,6 +646,64 @@ class CosSinRoPE(RoPE):
         x1 = x[..., : x.shape[-1] // 2]
         x2 = x[..., x.shape[-1] // 2 :]
         return torch.cat((-x2, x1), dim=-1)
+
+
+def _cos_sin_cache_rows(
+    cache: torch.Tensor,
+    query: torch.Tensor,
+    positions: torch.Tensor | None,
+) -> torch.Tensor:
+    """``CosSinRoPE._reshape_cache`` for a given cos/sin ``cache``."""
+    if positions is not None:
+        _maybe_check_max_pos(positions, max_valid_pos=cache.shape[0] - 1)
+    return _reshape_for_broadcast(cache, query.shape, positions)
+
+
+# combo_kernels rotates q and k in one launch. Inductor leaves tensors over 51.2M
+# elements out, judged at compile time: a dynamic-T graph compiled at small T combines
+# q and k at every T. Disabled on ROCm: MI350X CI diverges run-to-run on gpt_oss.
+@kernel_override("cos_sin_rope")
+@local_compile(
+    "rope",
+    is_batch_invariant=True,
+    is_bitwise=False,
+    options={"combo_kernels": torch.version.hip is None},
+)
+def _cos_sin_rope(
+    query: torch.Tensor,
+    key: torch.Tensor | None,
+    positions: torch.Tensor | None,
+    cache: torch.Tensor,
+    *,
+    inverse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Rotate the query (and key) by each token's row of the cos/sin RoPE cache.
+
+    ``CosSinRoPE.forward``, with the module's ``cache`` buffer passed in.
+
+    Kernel contract (``cos_sin_rope``), with ``R`` the rotary width:
+
+    - ``query``: ``[T, N, R]`` (bf16 in training), ``N`` the rank-local
+      heads; it may be a strided view. ``key``: ``[T, K, R]`` in the same
+      dtype, or ``None``.
+    - ``positions``: int64 ``[T]``, or ``None`` for ``0 .. T-1``.
+    - ``cache``: float32 ``[max_context_length, 2 * R]``, each position's
+      ``cos`` then ``sin`` (each frequency twice); it does not require grad.
+    - With ``cos``, ``sin`` the token's row at ``positions[t]``, each of
+      ``query`` and ``key`` becomes ``out = x * cos + rotate_half(x) * sin``
+      with ``x`` upcast to float32 and
+      ``rotate_half(x) = cat(-x[..., R/2:], x[..., :R/2])``, cast once to the
+      input dtype. Eager rounds both products to float32 before the add.
+    - Returns ``out_query`` if ``key`` is ``None``, else
+      ``(out_query, out_key)``. ``inverse=True`` raises
+      ``NotImplementedError``.
+    - Backward: ``grad = g * cos + rotate_half_t(g * sin)`` for each of
+      ``query`` and ``key``, with ``g`` the output gradient in float32 and
+      ``rotate_half_t(y) = cat(y[..., R/2:], -y[..., :R/2])``, cast once to
+      the input dtype. ``cache`` and ``positions`` get no gradient.
+    """
+    rope_cache = _cos_sin_cache_rows(cache, query, positions)
+    return CosSinRoPE.apply_rotary_emb(query, key, rope_cache, inverse=inverse)
 
 
 class CosSinVisionRoPE(RoPE):

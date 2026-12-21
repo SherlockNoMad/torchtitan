@@ -6,7 +6,7 @@
 
 """Qwen Sparse Attention with complete-block selection and indexer distillation."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import cast, NamedTuple
 
@@ -34,7 +34,7 @@ from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.decoder_sharding import token_id_placement
 from torchtitan.models.common.linear import maybe_gather_tp_input
 from torchtitan.models.qwen3_5.model import OffsetRMSNorm, Qwen35Attention
-from torchtitan.models.qwen3_5.rope import MRoPE as Qwen35MRoPE
+from torchtitan.models.qwen3_5.rope import _mrope_cache_rows, MRoPE as Qwen35MRoPE
 
 from torchtitan.tools.utils import has_cuda_capability
 
@@ -116,6 +116,23 @@ class MRoPE(Qwen35MRoPE):
     class Config(Qwen35MRoPE.Config):
         pass
 
+    def forward(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
+        *,
+        inverse: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        return _qwen3_8_flash_next_rope_region(
+            query,
+            key,
+            positions,
+            self.cache,
+            inverse=inverse,
+            mrope_section=self._mrope_section,
+        )
+
     @staticmethod
     def apply_rotary_emb(
         query: torch.Tensor,
@@ -139,6 +156,27 @@ class MRoPE(Qwen35MRoPE):
 
         query_THF = rotate(query)
         return query_THF if key is None else (query_THF, rotate(key))
+
+
+# The rope region with CosSinRoPE's options (see _cos_sin_rope in common/rope.py).
+@local_compile(
+    "rope",
+    is_batch_invariant=True,
+    is_bitwise=False,
+    options={"combo_kernels": torch.version.hip is None},
+)
+def _qwen3_8_flash_next_rope_region(
+    query: torch.Tensor,
+    key: torch.Tensor | None,
+    positions: torch.Tensor | None,
+    cache: torch.Tensor,
+    *,
+    inverse: bool = False,
+    mrope_section: Sequence[int],
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """``MRoPE.forward``, with the module's ``cache`` buffer passed in."""
+    rope_cache = _mrope_cache_rows(cache, query, positions, mrope_section)
+    return MRoPE.apply_rotary_emb(query, key, rope_cache, inverse=inverse)
 
 
 @local_compile("indexer_scores", is_batch_invariant=True, is_bitwise=False)
