@@ -429,11 +429,10 @@ class MuseSparkAttention(GQAttention):
 
         Every flavor's output norm is a weightless RMSNorm over each head: it
         runs ``_flatten_attention_output``. Other norms (including RMSNorm
-        subclasses) run the module (``_flatten_with_modules``).
+        subclasses) run the module, and no output norm skips it
+        (``_flatten_with_modules``).
         """
         norm = self.output_norm
-        if norm is None:
-            raise ValueError("MuseSparkAttention needs an output_norm.")
         if (
             type(norm) is RMSNorm
             and norm.weight is None
