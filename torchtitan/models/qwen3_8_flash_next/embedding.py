@@ -126,6 +126,83 @@ class NGramTable(nn.Embedding, Module):
         return row_sharded_embedding(cast(DTensor, self.weight), routing, dtype=dtype)
 
 
+def _mix_hashes(
+    shifted_T: list[torch.Tensor],
+    multipliers_G: torch.Tensor,
+    head_vocab_sizes_N: torch.Tensor,
+    head_offsets_N: torch.Tensor,
+) -> torch.Tensor:
+    ngram_size = multipliers_G.shape[0]
+    heads_per_ngram = head_vocab_sizes_N.shape[0] // (ngram_size - 1)
+    hashes_TN = []
+    mixed_T = shifted_T[0] * multipliers_G[0]
+    for position in range(1, ngram_size):
+        mixed_T = torch.bitwise_xor(
+            mixed_T, shifted_T[position] * multipliers_G[position]
+        )
+        begin = (position - 1) * heads_per_ngram
+        end = begin + heads_per_ngram
+        hashes_TN.append(
+            mixed_T.unsqueeze(-1).remainder(head_vocab_sizes_N[begin:end])
+            + head_offsets_N[begin:end]
+        )
+    return torch.cat(hashes_TN, -1)
+
+
+@kernel_override("ple_hash_ids")
+@local_compile("ple_hash_ids", is_batch_invariant=True, is_bitwise=True)
+def _ple_hash_ids(
+    input_ids_T: torch.Tensor,
+    document_positions_T: torch.Tensor,
+    multipliers_G: torch.Tensor,
+    head_vocab_sizes_N: torch.Tensor,
+    head_offsets_N: torch.Tensor,
+    *,
+    eos_token_id: int,
+) -> torch.Tensor:
+    """Hash each token's document-local n-grams into table rows, ``[T, N]``.
+
+    Padding is hashed like any token. The data pipeline starts padding at
+    document position 0, so it never enters a real document's history;
+    like the GDN layers, PLE does not skip padding inside a document.
+
+    Kernel contract (G = n-gram size, the token itself included, N = hash
+    heads, M = N / (G - 1) heads per n-gram length):
+
+    - Inputs: ``input_ids_T`` ``[T]`` integer token ids;
+      ``document_positions_T`` ``[T]``, each token's position in its document
+      (0 starts one); the ``NGramEmbedding`` buffers ``multipliers_G``
+      (``layer_multipliers``), ``head_vocab_sizes_N``
+      (``ngram_heads_vocab_sizes``) and ``head_offsets_N``
+      (``ngram_heads_offsets``), int64; ``eos_token_id``.
+    - Output: int64 ``[T, N]``. A token's history starts at its document's
+      start or after the last EOS before it, whichever is later; ids before
+      it read as ``eos_token_id``. For n = 2 .. G, ``mixed = XOR over s < n of
+      id[t - s] * multipliers_G[s]`` (int64, wrapping), and head h of length
+      n gives ``mixed % head_vocab_sizes_N[h] + head_offsets_N[h]`` (floor
+      modulo), heads grouped by n.
+    - Backward: none; integer outputs.
+    """
+    ngram_size = multipliers_G.shape[0]
+    input_ids_T = input_ids_T.long()
+    indices_T = torch.arange(input_ids_T.numel(), device=input_ids_T.device)
+    starts_T = document_starts(document_positions_T)
+    eos_T = torch.where(input_ids_T == eos_token_id, indices_T + 1, 0).cummax(0).values
+    previous_eos_T = F.pad(eos_T[:-1], (1, 0))
+    starts_T = torch.maximum(starts_T, previous_eos_T)
+    shifted_T: list[torch.Tensor] = []
+    for shift in range(ngram_size):
+        source_T = indices_T - shift
+        shifted_T.append(
+            torch.where(
+                source_T >= starts_T,
+                input_ids_T[source_T.clamp_min(0)],
+                eos_token_id,
+            )
+        )
+    return _mix_hashes(shifted_T, multipliers_G, head_vocab_sizes_N, head_offsets_N)
+
+
 class NGramEmbedding(Module):
     """Map XOR hashes of document-local token history to lexical embeddings."""
 
@@ -208,52 +285,26 @@ class NGramEmbedding(Module):
             )
         )
 
-    @local_compile("ple_hash_ids", is_batch_invariant=True, is_bitwise=True)
     def hash_ids(
         self, input_ids_T: torch.Tensor, *, document_positions_T: torch.Tensor
     ) -> torch.Tensor:
-        """Hash each token's document-local n-grams into table rows, ``[T, N]``.
-
-        Padding is hashed like any token. The data pipeline starts padding at
-        document position 0, so it never enters a real document's history;
-        like the GDN layers, PLE does not skip padding inside a document.
-        """
-        input_ids_T = input_ids_T.long()
-        indices_T = torch.arange(input_ids_T.numel(), device=input_ids_T.device)
-        starts_T = document_starts(document_positions_T)
-        eos_T = (
-            torch.where(input_ids_T == self.eos_token_id, indices_T + 1, 0)
-            .cummax(0)
-            .values
+        """Hash each token's document-local n-grams into table rows, ``[T, N]``."""
+        return _ple_hash_ids(
+            input_ids_T,
+            document_positions_T,
+            self.layer_multipliers,
+            self.ngram_heads_vocab_sizes,
+            self.ngram_heads_offsets,
+            eos_token_id=self.eos_token_id,
         )
-        previous_eos_T = F.pad(eos_T[:-1], (1, 0))
-        starts_T = torch.maximum(starts_T, previous_eos_T)
-        shifted_T: list[torch.Tensor] = []
-        for shift in range(self.ngram_size):
-            source_T = indices_T - shift
-            shifted_T.append(
-                torch.where(
-                    source_T >= starts_T,
-                    input_ids_T[source_T.clamp_min(0)],
-                    self.eos_token_id,
-                )
-            )
-        return self.mix_hashes(shifted_T)
 
     def mix_hashes(self, shifted_T: list[torch.Tensor]) -> torch.Tensor:
-        hashes_TN = []
-        mixed_T = shifted_T[0] * self.layer_multipliers[0]
-        for position in range(1, self.ngram_size):
-            mixed_T = torch.bitwise_xor(
-                mixed_T, shifted_T[position] * self.layer_multipliers[position]
-            )
-            begin = (position - 1) * self.heads_per_ngram
-            end = begin + self.heads_per_ngram
-            hashes_TN.append(
-                mixed_T.unsqueeze(-1).remainder(self.ngram_heads_vocab_sizes[begin:end])
-                + self.ngram_heads_offsets[begin:end]
-            )
-        return torch.cat(hashes_TN, -1)
+        return _mix_hashes(
+            shifted_T,
+            self.layer_multipliers,
+            self.ngram_heads_vocab_sizes,
+            self.ngram_heads_offsets,
+        )
 
     def forward(
         self,
