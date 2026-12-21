@@ -12,6 +12,7 @@ import spmd_types as spmd
 import torch
 import torch_remat as remat
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.models.common.attention import (
     Attention,
@@ -21,7 +22,13 @@ from torchtitan.models.common.attention import (
 )
 from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
 from torchtitan.models.common.nn_modules import RMSNorm
-from torchtitan.models.common.rope import _RotatePairs, ComplexRoPE, RoPE
+from torchtitan.models.common.rope import (
+    _complex_cache_rows,
+    _complex_rope_region,
+    _RotatePairs,
+    ComplexRoPE,
+    RoPE,
+)
 
 __all__ = ["DeepSeekMLAAttention"]
 
@@ -162,19 +169,6 @@ class DeepSeekMLAAttention(Attention):
         output = output.contiguous().view(num_tokens, -1)
         return self.wo(output)
 
-    # Cat options: _RotateTail concatenates q's untouched int32 words with the rotated ones;
-    # Inductor's default pointwise cat makes that masked loads, slower than a plain cat.
-    # No pointwise autotuning, as in ComplexRoPE.forward: RoPE is inlined here, so this region's options apply.
-    @local_compile(
-        "mla_qk",
-        is_batch_invariant=True,
-        is_bitwise=False,
-        options={
-            "max_pointwise_cat_inputs": 0,
-            "max_complex_pointwise_cat_inputs": 0,
-            "triton.autotune_pointwise": False,
-        },
-    )
     def _apply_rope_to_q_and_k_pe(
         self,
         q: torch.Tensor,
@@ -192,24 +186,98 @@ class DeepSeekMLAAttention(Attention):
             The rotated query, same shape as ``q``, and the rotated ``k_pe`` as
             ``[T, 1, qk_rope_head_dim]``.
         """
+        if type(self.rope) is ComplexRoPE:
+            return _mla_qk(q, k_pe, positions, self.rope.cache)
+        # ComplexRoPE subclasses, which may replace forward, and other RoPEs.
+        return self._split_rope_cat(q, k_pe, positions)
+
+    # Cat options: as _mla_qk's.
+    @local_compile(
+        "mla_qk",
+        is_batch_invariant=True,
+        is_bitwise=False,
+        options={
+            "max_pointwise_cat_inputs": 0,
+            "max_complex_pointwise_cat_inputs": 0,
+            "triton.autotune_pointwise": False,
+        },
+    )
+    def _split_rope_cat(
+        self,
+        q: torch.Tensor,
+        k_pe: torch.Tensor,
+        positions: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``_apply_rope_to_q_and_k_pe`` with any RoPE: split -> rope -> cat."""
         k_pe = k_pe.unsqueeze(1)
-        if (
-            torch.compiler.is_compiling()
-            and type(self.rope) is ComplexRoPE
-            and q.dtype == torch.bfloat16
-            and q.is_contiguous()
-        ):
-            # Under compile, ComplexRoPE's cache holds adjacent (cos, sin) pairs, so a contiguous
-            # bf16 q can rotate inside its row viewed as int32 pairs (_RotateTail). Eager and
-            # ComplexRoPE subclasses, which may replace forward, keep split -> rope -> cat below.
-            cache = self.rope._reshape_cache(q, positions).unflatten(-1, (-1, 2))
-            cos, sin = cache[..., 0], cache[..., 1]
-            return _RotateTail.apply(q, cos, sin), _RotatePairs.apply(k_pe, cos, sin)
         q_nope, q_pe = torch.split(
             q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
         )
         q_pe, k_pe = self.rope(q_pe, k_pe, positions)
         return torch.cat([q_nope, q_pe], dim=-1), k_pe
+
+
+# Cat options: _RotateTail concatenates q's untouched int32 words with the rotated ones;
+# Inductor's default pointwise cat makes that masked loads, slower than a plain cat.
+# No pointwise autotuning, as in ComplexRoPE.forward: RoPE is inlined here, so this region's options apply.
+@kernel_override("mla_qk")
+@local_compile(
+    "mla_qk",
+    is_batch_invariant=True,
+    is_bitwise=False,
+    options={
+        "max_pointwise_cat_inputs": 0,
+        "max_complex_pointwise_cat_inputs": 0,
+        "triton.autotune_pointwise": False,
+    },
+)
+def _mla_qk(
+    q: torch.Tensor,
+    k_pe: torch.Tensor,
+    positions: torch.Tensor | None,
+    cache: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rotate the rope dims of ``q`` and ``k_pe`` with ``ComplexRoPE``.
+
+    ``DeepSeekMLAAttention._apply_rope_to_q_and_k_pe`` for a ``ComplexRoPE``,
+    with its ``cache`` buffer passed in.
+
+    Kernel contract (``mla_qk``), with ``N`` the nope and ``R`` the rope
+    columns per head (``R = k_pe.shape[-1]``, ``N = q.shape[-1] - R``):
+
+    - ``q``: ``[T, H, N + R]`` (bf16 in training), rank-local heads, nope
+      columns then rope columns. ``k_pe``: ``[T, R]`` in the same dtype, the
+      rope key shared by all heads (a strided view of the ``wkv_a`` output).
+    - ``positions``: int64 ``[T]``, or ``None`` for ``0 .. T-1``.
+    - ``cache``: complex64 ``[max_context_length, R / 2]``,
+      ``exp(i * position * inv_freq)``; it does not require grad.
+    - The rope columns of each head of ``q`` and of ``k_pe`` are rotated as
+      ``complex_rope`` (``common/rope.py``) does; the nope columns are copied.
+      Compiled, a contiguous bf16 ``q`` rotates in place in its row viewed as
+      int32 pairs, with the same float32 arithmetic.
+    - Returns ``q`` ``[T, H, N + R]`` and ``k_pe`` ``[T, 1, R]``, contiguous,
+      in the input dtypes.
+    - Backward: copied columns pass the output gradient through; rotated
+      columns rotate it by the opposite angle in float32, cast once to the
+      input dtype. ``cache`` and ``positions`` get no gradient.
+    """
+    k_pe = k_pe.unsqueeze(1)
+    if (
+        torch.compiler.is_compiling()
+        and q.dtype == torch.bfloat16
+        and q.is_contiguous()
+    ):
+        # Under compile, ComplexRoPE's cache holds adjacent (cos, sin) pairs, so a contiguous
+        # bf16 q can rotate inside its row viewed as int32 pairs (_RotateTail). Eager keeps
+        # split -> rope -> cat below.
+        cos_sin = _complex_cache_rows(cache, q, positions).unflatten(-1, (-1, 2))
+        cos, sin = cos_sin[..., 0], cos_sin[..., 1]
+        return _RotateTail.apply(q, cos, sin), _RotatePairs.apply(k_pe, cos, sin)
+    rope_head_dim = k_pe.shape[-1]
+    q_nope, q_pe = torch.split(q, [q.shape[-1] - rope_head_dim, rope_head_dim], dim=-1)
+    # The rope region without the complex_rope override, which mla_qk's covers.
+    q_pe, k_pe = _complex_rope_region(q_pe, k_pe, positions, cache)
+    return torch.cat([q_nope, q_pe], dim=-1), k_pe
 
 
 class _RotateTail(torch.autograd.Function):
