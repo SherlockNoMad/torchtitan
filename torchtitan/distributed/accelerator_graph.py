@@ -6,6 +6,7 @@
 
 """Accelerator graph wrappers with a shared memory pool."""
 
+import contextlib
 import logging
 import warnings
 from collections.abc import Callable, Iterable, Sequence
@@ -248,6 +249,8 @@ class AcceleratorGraphManager:
         self._dummy_graph: torch.cuda.CUDAGraph | None = None
         self.all_annotations: dict[int, list[Any]] = {}
         self.capture_allowed = True
+        # True while capture() records CUDA graph annotations.
+        self.annotating = False
 
     @property
     def all_wrappers_warmed_up(self) -> bool:
@@ -301,15 +304,19 @@ class AcceleratorGraphManager:
         """Capture ``fn(*args)`` into a new graph and return the graph and output."""
         if utils.device_type == "cuda":
             cuda_graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(
-                cuda_graph,
-                pool=self.graph_pool,
-                stream=cast(torch.cuda.Stream, self.stream),
-                enable_annotations=True,
-                annotation_config=annotation_config,
-                capture_error_mode="thread_local",
-            ):
-                output = fn(*args)
+            self.annotating = True
+            try:
+                with torch.cuda.graph(
+                    cuda_graph,
+                    pool=self.graph_pool,
+                    stream=cast(torch.cuda.Stream, self.stream),
+                    enable_annotations=True,
+                    annotation_config=annotation_config,
+                    capture_error_mode="thread_local",
+                ):
+                    output = fn(*args)
+            finally:
+                self.annotating = False
             self.all_annotations.update(get_kernel_annotations())
             return cuda_graph, output
         graph = torch.accelerator.Graph(
@@ -366,6 +373,20 @@ accelerator_graph_manager = AcceleratorGraphManager()
 def accelerator_graph_teardown() -> None:
     """Destroy all accelerator graphs and release the shared memory pool."""
     accelerator_graph_manager.teardown()
+
+
+def annotate_kernels(
+    annotation: dict[str, Any],
+) -> contextlib.AbstractContextManager[None]:
+    """Tag the kernels an accelerator graph captures inside the block with
+    ``annotation``, and the backward kernels of the autograd nodes created in
+    it with ``annotation`` plus ``"autograd_phase": "backward"``. The trace
+    export stamps it on each replayed kernel. A null context outside an
+    annotated capture; a no-op where the driver lacks graph annotations
+    (``torch.cuda.graph_annotations.is_available()``)."""
+    if not accelerator_graph_manager.annotating:
+        return contextlib.nullcontext()
+    return torch.cuda.graph_annotations.mark_kernels(annotation)
 
 
 def get_accelerator_graph_annotations() -> dict[int, list[Any]]:
