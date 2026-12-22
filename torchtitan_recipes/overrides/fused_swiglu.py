@@ -328,15 +328,11 @@ class FusedSwiGLU(BinaryActivationFn):
     def __call__(
         self, gate_up: torch.Tensor, *, offsets: torch.Tensor | None = None
     ) -> torch.Tensor:
-        # Eager: the compiler can't fuse into the Triton op, so the base's compiled
-        # region would only add graphs.
+        # Eager, outside the fused_binary_activation region: the compiler can't fuse
+        # into the Triton op, so a compiled region would only add graphs.
         if offsets is not None:
             return silu_and_mul_op(gate_up, offsets)
         return _silu_and_mul_dense(gate_up)
-
-    def _activation_fn(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-        # Only satisfies the abstract base: the __call__ above never calls it.
-        return torch.nn.functional.silu(gate) * up
 
 
 def _silu_and_mul_dense(gate_up: torch.Tensor) -> torch.Tensor:

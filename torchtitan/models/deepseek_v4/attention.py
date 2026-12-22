@@ -11,6 +11,7 @@ import torch
 import torch_remat as remat
 from torch.export import register_dataclass
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
 from torchtitan.models.common.attention import (
@@ -292,6 +293,97 @@ class CompressedSparseAttention(DSV4InnerAttention):
         )
 
 
+@kernel_override("deepseek_v4_q_rms_rescale")
+def _q_rms_rescale(q: torch.Tensor, *, eps: float) -> torch.Tensor:
+    """Rescale each query head to unit RMS: ``q * rsqrt(mean(q * q, -1) + eps)``.
+
+    Kernel contract:
+
+    - Input: ``q`` ``[T, H, D]`` (local heads, ``D`` = head_dim), bf16 in
+      mixed-precision training.
+    - Output: ``[T, H, D]`` in ``q.dtype``. Every op rounds to ``q.dtype``:
+      ``q * q``, its mean over ``D`` (accumulated in float32, rounded once),
+      ``+ eps``, ``rsqrt``, and the final multiply.
+    - Backward: with ``r = rsqrt(mean(q * q, -1) + eps)`` and ``g`` the output
+      gradient, ``grad_q = g * r - q * r**3 * mean(g * q, -1)``. The reference
+      runs autograd's ops, each rounding to ``q.dtype``.
+    """
+    return q * torch.rsqrt(q.square().mean(-1, keepdim=True) + eps)
+
+
+@kernel_override("deepseek_v4_partial_rope")
+def _partial_rope(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    positions: torch.Tensor | None,
+    *,
+    rope: RoPE,
+    rope_head_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rotate the last ``rope_head_dim`` channels of the queries and the KV latent.
+
+    Kernel contract (D = head_dim, R = rope_head_dim):
+
+    - Inputs: ``q`` ``[T, H, D]`` (local heads) and ``kv`` ``[T, D]`` (the
+      single-head KV latent), bf16 in mixed-precision training; ``positions``
+      int64 ``[T]``, or ``None`` for ``0 .. T-1``; ``rope``, the layer's
+      RoPE module. Every flavor uses ``ComplexRoPE``, whose ``rope.cache`` is
+      the complex64 table ``[max_context_length, R / 2]`` of
+      ``exp(i * position * inv_freq)``.
+    - Outputs: contiguous ``q`` ``[T, H, D]`` and ``kv`` ``[T, D]`` in the
+      input dtypes. Channels ``[0, D - R)`` are copied. In channels
+      ``[D - R, D)`` each pair ``(x[2k], x[2k + 1])`` is multiplied, as the
+      complex number ``x[2k] + i * x[2k + 1]``, by ``rope.cache[positions[t], k]``
+      in float32 and rounded once to the input dtype; ``kv`` uses the same
+      per-token rotation as every head of ``q``.
+    - Backward: gradients for ``q`` and ``kv``. Copied channels pass the
+      output gradient through; rotated channels rotate it by the conjugate
+      (opposite angle) in float32 and round once to the input dtype.
+    """
+    nope_head_dim = q.size(-1) - rope_head_dim
+    q_nope, q_rope = torch.split(q, [nope_head_dim, rope_head_dim], dim=-1)
+    kv_nope, kv_rope = torch.split(kv, [nope_head_dim, rope_head_dim], dim=-1)
+    q_rope, kv_rope = rope(q_rope, kv_rope.unsqueeze(1), positions)
+    q = torch.cat([q_nope, q_rope], dim=-1)
+    kv = torch.cat([kv_nope, kv_rope.squeeze(1)], dim=-1)
+    return q, kv
+
+
+@kernel_override("deepseek_v4_inverse_partial_rope")
+def _inverse_partial_rope(
+    o: torch.Tensor,
+    positions: torch.Tensor | None,
+    *,
+    rope: RoPE,
+    rope_head_dim: int,
+) -> torch.Tensor:
+    """Undo the rotation of the last ``rope_head_dim`` channels of the attention output.
+
+    Kernel contract (D = head_dim, R = rope_head_dim):
+
+    - Inputs: ``o`` ``[T, H, D]`` (local heads), bf16 in mixed-precision
+      training. It is the sparse attention kernel's head-major output
+      (``[H, T, D]`` storage, strides ``(D, T * D, 1)``), so not contiguous.
+      ``positions`` int64 ``[T]``, or ``None`` for ``0 .. T-1``; ``rope``, the
+      layer's RoPE module. Every flavor uses ``ComplexRoPE``, whose
+      ``rope.cache`` is the complex64 table ``[max_context_length, R / 2]`` of
+      ``exp(i * position * inv_freq)``.
+    - Output: contiguous ``[T, H, D]`` in ``o.dtype`` (the caller views it as
+      ``[T, groups, -1]``). Channels ``[0, D - R)`` are copied. In channels
+      ``[D - R, D)`` each pair ``(x[2k], x[2k + 1])`` is multiplied, as the
+      complex number ``x[2k] + i * x[2k + 1]``, by
+      ``conj(rope.cache[positions[t], k])`` in float32 and rounded once to
+      ``o.dtype``.
+    - Backward: the gradient for ``o``. Copied channels pass the output
+      gradient through; rotated channels rotate it by
+      ``rope.cache[positions[t], k]`` (the forward angle) in float32 and round
+      once to ``o.dtype``.
+    """
+    o_nope, o_rope = torch.split(o, [o.size(-1) - rope_head_dim, rope_head_dim], dim=-1)
+    o_rope = rope(o_rope, positions=positions, inverse=True)
+    return torch.cat([o_nope, o_rope], dim=-1)
+
+
 class DeepSeekV4Attention(Attention):
     """DeepSeek V4 attention wrapper around sparse inner attention.
 
@@ -443,18 +535,14 @@ class DeepSeekV4Attention(Attention):
             _assert_spmd_attention_type(q, tp=spmd.S(1))
         # The rescale reads the wq_b projection output with bare ops.
         remat.recompute_needs_tensor(q)
-        q = q * torch.rsqrt(q.square().mean(-1, keepdim=True) + self.norm_eps)
-        q_nope, q_rope = torch.split(q, [self.head_dim - rd, rd], dim=-1)
+        q = _q_rms_rescale(q, eps=self.norm_eps)
 
         kv = self.wkv(x)
         # kv_norm reads the wkv projection output with bare ops.
         remat.recompute_needs_tensor(kv)
         kv = self.kv_norm(kv)
-        kv_nope, kv_rope = torch.split(kv, [self.head_dim - rd, rd], dim=-1)
 
-        q_rope, kv_rope = self.rope(q_rope, kv_rope.unsqueeze(1), positions)
-        q = torch.cat([q_nope, q_rope], dim=-1)
-        kv = torch.cat([kv_nope, kv_rope.squeeze(1)], dim=-1)
+        q, kv = _partial_rope(q, kv, positions, rope=self.rope, rope_head_dim=rd)
 
         attn_sink_param = self.attn_sink.weight.squeeze(-1)
         if self.compress_ratio == 4:
@@ -503,9 +591,7 @@ class DeepSeekV4Attention(Attention):
                 attention_metadata=attention_metadata,
             )
 
-        o_nope, o_rope = torch.split(o, [self.head_dim - rd, rd], dim=-1)
-        o_rope = self.rope(o_rope, positions=positions, inverse=True)
-        o = torch.cat([o_nope, o_rope], dim=-1)
+        o = _inverse_partial_rope(o, positions, rope=self.rope, rope_head_dim=rd)
 
         with spmd.local():
             n_local_heads = o.shape[1]

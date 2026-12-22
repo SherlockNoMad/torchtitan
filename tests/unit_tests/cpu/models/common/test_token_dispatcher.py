@@ -8,7 +8,10 @@ import unittest
 
 import torch
 
-from torchtitan.models.common.moe.token_dispatcher import LocalTokenDispatcher
+from torchtitan.models.common.moe.token_dispatcher import (
+    _sort_routes_by_expert,
+    LocalTokenDispatcher,
+)
 
 
 class TestArgsortExpertIds(unittest.TestCase):
@@ -22,8 +25,10 @@ class TestArgsortExpertIds(unittest.TestCase):
             ).build()
             ids_TK = torch.randint(0, num_experts, (4096, 1))
             ids_TK[0] = num_experts - 1
-            routed_ND, _ = dispatcher._local_reorder(
-                torch.arange(4096)[:, None], ids_TK
+            routed_ND, _ = _sort_routes_by_expert(
+                torch.arange(4096)[:, None],
+                ids_TK,
+                expert_ids_sort_dtype=dispatcher._expert_ids_sort_dtype,
             )
             self.assertTrue(
                 torch.equal(

@@ -13,6 +13,7 @@ import torch_remat as remat
 from torch import nn
 
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile, LocalCompileConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.models.base.model import FlopsEstimator
@@ -38,6 +39,24 @@ def _normalize(x: torch.Tensor, eps: float) -> torch.Tensor:
     return x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + eps)
 
 
+@kernel_override("inkling2_rms_norm")
+def _rms_norm(x_TD: torch.Tensor, weight_D: torch.Tensor, eps: float) -> torch.Tensor:
+    """RMS-normalize ``x_TD`` over D in float32 and scale by ``weight_D``.
+
+    The ``inkling2_rms_norm`` kernel override point. ``x_TD`` is [T, D], float32
+    (block-mix outputs) or bf16 (embeddings); ``weight_D`` is [D]. With
+    ``xf = x_TD.float()``::
+
+        out = weight_D * (xf * rsqrt(mean(xf * xf) + eps))
+
+    rounded once to ``x_TD.dtype``. The square, mean, add, rsqrt and both
+    products are float32 (``weight_D`` is promoted); eager CUDA computes the
+    mean as the sum times ``float32(1 / D)``. Backward returns the gradients of
+    ``x_TD`` and ``weight_D`` in their dtypes.
+    """
+    return (weight_D * _normalize(x_TD, eps)).to(x_TD.dtype)
+
+
 class Inkling2RMSNorm(RMSNorm):
     """Accept FP32 block-mix inputs with BF16 weights, as HF does."""
 
@@ -47,7 +66,7 @@ class Inkling2RMSNorm(RMSNorm):
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         assert self.eps is not None
-        return (self.weight * _normalize(input, self.eps)).to(input.dtype)
+        return _rms_norm(input, self.weight, self.eps)
 
 
 class Inkling2LMHead(Linear):
@@ -68,6 +87,7 @@ class Inkling2LMHead(Linear):
 # Guards specialize on len(blocks), the partial's dtype, the query's rank and
 # grad mode: Small's schedule compiles 26 graphs for training and 24 more for
 # no-grad evaluation (default limit 8).
+@kernel_override("inkling2_block_mix")
 @local_compile(
     "inkling2_block_mix",
     is_batch_invariant=True,
@@ -84,6 +104,23 @@ def _mix_blocks(
     """Mix block snapshots and the current partial block at each token.
 
     blocks are normalized FP32 [T, D] snapshots; partial_TD is normalized here.
+
+    Kernel contract:
+
+    - Inputs: ``query`` the float32 learned queries, ``[Q, D]`` or ``[D]`` for
+      Q = 1 (Q = 1 for the MLP and final mixes and sliding-window attention,
+      3 for full attention, 4 for the recurrent messages); ``partial_TD``
+      ``[T, D]``, the current partial block, not normalized (bf16 or
+      float32); ``blocks`` the B block snapshots, each float32 ``[T, D]``
+      and already RMS-normalized.
+    - Output: float32 ``[T, Q, D]``. With autocast off and everything in
+      float32, the states are ``[*blocks, normalize(partial_TD)]``
+      (``x * rsqrt(mean(x * x, -1) + eps)``); each query's scores are the dot
+      products ``sum_D(state * query)``, scaled by ``D ** -0.5`` and
+      softmaxed over the B + 1 states; the output is the probability-weighted
+      sum of the states, added in state order.
+    - Backward: the gradients of ``query``, ``partial_TD`` and every snapshot,
+      in their dtypes.
     """
     with torch.autocast(partial_TD.device.type, enabled=False):
         query_QD = query.reshape(-1, partial_TD.size(-1))
@@ -100,6 +137,45 @@ def _mix_blocks(
         for b, s_TD in enumerate(states[1:], 1):
             out_TQD = out_TQD + probs_TQB[..., b, None] * s_TD.unsqueeze(1)
         return out_TQD
+
+
+@kernel_override("inkling2_message_gate_input")
+def _message_gate_input(
+    x_TD: torch.Tensor, message_TD: torch.Tensor, *, eps: float, dtype: torch.dtype
+) -> torch.Tensor:
+    """RMS-normalize ``x_TD`` and ``message_TD``, concatenate them, cast to ``dtype``.
+
+    The ``inkling2_message_gate_input`` kernel override point: the input of
+    ``Inkling2MessageGate``'s down projection. ``x_TD`` and ``message_TD`` are
+    [T, D] (float32 in Mini's recurrent passes); the output is [T, 2 * D] in
+    ``dtype``, the down projection's weight dtype. Each half is
+    ``xf * rsqrt(mean(xf * xf) + eps)`` with ``xf = input.float()``, computed in
+    float32 (eager CUDA computes the mean as the sum times ``float32(1 / D)``)
+    and rounded once to ``dtype``. Backward returns the gradients of ``x_TD``
+    and ``message_TD`` in their dtypes.
+    """
+    return torch.cat((_normalize(x_TD, eps), _normalize(message_TD, eps)), -1).to(dtype)
+
+
+@kernel_override("inkling2_message_combine")
+def _combine_message(
+    x_TD: torch.Tensor,
+    message_TD: torch.Tensor,
+    forget_TD: torch.Tensor,
+    gain_TD: torch.Tensor,
+) -> torch.Tensor:
+    """Mix a previous-pass message into ``x_TD`` with tanh gates.
+
+    The ``inkling2_message_combine`` kernel override point. All inputs are
+    [T, D]; ``forget_TD`` and ``gain_TD`` are the float32 gate projections::
+
+        out = (1 - tanh(forget_TD)) * x_TD.float() + tanh(gain_TD) * message_TD.float()
+
+    tanh, ``1 - t``, both products and the sum are float32, without FMA
+    contraction, and the output is float32. Backward returns the gradients of
+    all four inputs in their dtypes.
+    """
+    return (1 - forget_TD.tanh()) * x_TD.float() + gain_TD.tanh() * message_TD.float()
 
 
 class Inkling2MessageGate(Module):
@@ -120,19 +196,18 @@ class Inkling2MessageGate(Module):
         self.eps = config.eps
 
     def forward(self, x_TD: torch.Tensor, message_TD: torch.Tensor) -> torch.Tensor:
-        inputs = torch.cat(
-            (_normalize(x_TD, self.eps), _normalize(message_TD, self.eps)), -1
+        gate_TG = self.down_proj(
+            _message_gate_input(
+                x_TD, message_TD, eps=self.eps, dtype=self.down_proj.weight.dtype
+            )
         )
-        gate_TG = self.down_proj(inputs.to(self.down_proj.weight.dtype))
         remat.recompute_needs_tensor(gate_TG)
         with torch.autocast(x_TD.device.type, enabled=False):
             gate_TG = gate_TG.float()
             forget_TD = self.forget_gate_proj(gate_TG)
             gain_TD = self.message_gate_proj(gate_TG)
             remat.recompute_needs_tensor(forget_TD, gain_TD)
-            return (
-                1 - forget_TD.tanh()
-            ) * x_TD.float() + gain_TD.tanh() * message_TD.float()
+            return _combine_message(x_TD, message_TD, forget_TD, gain_TD)
 
 
 class Inkling2Block(TransformerBlock):

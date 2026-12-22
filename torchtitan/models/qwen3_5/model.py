@@ -67,6 +67,78 @@ from .vision_encoder import Qwen35VisionEncoder
 # R = rotary dimension, P = non-rotary dimension.
 
 
+@local_compile(
+    "offset_rmsnorm", is_batch_invariant=False, is_bitwise=False, recompile_limit=16
+)
+def _offset_rmsnorm_region(
+    x_TD: torch.Tensor, weight_D: torch.Tensor, *, eps: float
+) -> torch.Tensor:
+    """The ``offset_rmsnorm`` region: ``OffsetRMSNorm`` without its kernel override.
+
+    ``_residual_sum_and_offset_rmsnorm`` runs it too, so the region still covers
+    ``ffn_norm`` when ``residual_sum_and_norm`` runs eagerly.
+    """
+    # Upcast to float32 for numerical stability in pow/rsqrt
+    input_dtype = x_TD.dtype
+    x_TD = x_TD.float()
+    variance = x_TD.pow(2).mean(-1, keepdim=True)
+    x_TD = x_TD * torch.rsqrt(variance + eps)
+    return ((1.0 + weight_D.float()) * x_TD).to(input_dtype)
+
+
+@kernel_override("offset_rmsnorm")
+def _offset_rmsnorm(
+    x_TD: torch.Tensor, weight_D: torch.Tensor, *, eps: float
+) -> torch.Tensor:
+    """RMSNorm over the last dim, scaled by ``1 + weight_D``.
+
+    Kernel contract:
+
+    - Inputs: ``x_TD`` ``[T, D]`` or ``[T, H, D]`` (the QK norms' local heads,
+      possibly a strided view of a projection), bf16 in mixed-precision
+      training; ``weight_D`` ``[D]``, bf16 under FSDP mixed precision.
+    - Output: ``x_TD``'s shape and dtype. In float32, with ``x`` upcast:
+      ``x.pow(2).mean(-1)``, ``x * rsqrt(mean + eps)``, then times
+      ``1 + weight_D.float()``, rounded once to ``x_TD``'s dtype.
+    - Backward: the gradients of ``x_TD`` and ``weight_D`` in their dtypes,
+      autograd's of the float32 ops above; the weight gradient sums over all
+      rows in float32.
+    - Not Qwen3.5's ``ffn_norm``: ``residual_sum_and_offset_rmsnorm`` covers it.
+    - Not covered: the generator's QSA indexer decode
+      (``VLLMQSAIndexer._decode_prep``, always compiled) calls
+      ``_offset_rmsnorm_region``.
+    """
+    return _offset_rmsnorm_region(x_TD, weight_D, eps=eps)
+
+
+@kernel_override("residual_sum_and_offset_rmsnorm")
+@local_compile("residual_sum_and_norm", is_batch_invariant=False, is_bitwise=False)
+def _residual_sum_and_offset_rmsnorm(
+    residual_TD: torch.Tensor,
+    delta_TD: torch.Tensor,
+    weight_D: torch.Tensor,
+    *,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``residual_sum_and_norm`` with an ``OffsetRMSNorm``, Qwen3.5's ``ffn_norm``.
+
+    Kernel contract:
+
+    - Inputs: ``residual_TD`` and ``delta_TD`` ``[T, D]`` in one dtype, bf16 in
+      mixed-precision training; ``weight_D`` ``[D]``, bf16 under FSDP mixed
+      precision.
+    - Outputs: ``h_TD = residual_TD + delta_TD`` rounded to the input dtype, and
+      ``OffsetRMSNorm``'s output for ``h_TD`` (see ``_offset_rmsnorm``), both
+      ``[T, D]`` in the input dtype.
+    - Backward: the gradients of ``residual_TD`` and ``delta_TD``, each the sum
+      of ``h_TD``'s output gradient and the norm's input gradient in the input
+      dtype, and of ``weight_D``, summed over T in float32.
+    - Covers Qwen3.5's ``ffn_norm``, which ``offset_rmsnorm`` doesn't reach.
+    """
+    h_TD = residual_TD + delta_TD
+    return h_TD, _offset_rmsnorm_region(h_TD, weight_D, eps=eps)
+
+
 class OffsetRMSNorm(Module):
     """RMSNorm with offset: ``(1 + weight) * norm(x)``.
 
@@ -83,16 +155,8 @@ class OffsetRMSNorm(Module):
         self.eps = config.eps
         self.weight = nn.Parameter(torch.empty(config.dim))
 
-    @local_compile(
-        "offset_rmsnorm", is_batch_invariant=False, is_bitwise=False, recompile_limit=16
-    )
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        # Upcast to float32 for numerical stability in pow/rsqrt
-        input_dtype = input.dtype
-        input = input.float()
-        variance = input.pow(2).mean(-1, keepdim=True)
-        input = input * torch.rsqrt(variance + self.eps)
-        return ((1.0 + self.weight.float()) * input).to(input_dtype)
+        return _offset_rmsnorm(input, self.weight, eps=self.eps)
 
 
 class Qwen35Attention(Attention):
@@ -209,30 +273,21 @@ class Qwen35Attention(Attention):
         """
         return (out_THV * torch.sigmoid(gate_THV)).reshape(out_THV.shape[0], -1)
 
-    # TODO: consider moving this to rope directly.
-    # TODO: enable combo_kernels once Inductor checks its 51.2M-element limit at
-    # runtime instead of the compile-time size hint (dynamic T regresses prefill).
-    @local_compile("partial_rope", is_batch_invariant=True, is_bitwise=False)
     def _partial_rope(
         self,
         xq_THK: torch.Tensor,
         xk_THK: torch.Tensor,
         positions: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Apply RoPE to the first ``rotary_dim`` channels of each head; keep the rest."""
+        """Apply RoPE to the first ``rotary_dim`` channels of each head; keep the rest.
+
+        Each RoPE variant runs its own ``partial_rope`` region: Qwen3.5's
+        ``MRoPE`` and Qwen3.8 Flash Next's rotate in different dtypes.
+        """
         assert self.rotary_dim <= self.head_dim
-        xq_THR, xq_THP = (
-            xq_THK[..., : self.rotary_dim],
-            xq_THK[..., self.rotary_dim :],
-        )
-        xk_THR, xk_THP = (
-            xk_THK[..., : self.rotary_dim],
-            xk_THK[..., self.rotary_dim :],
-        )
-        xq_THR, xk_THR = self.rope(xq_THR, xk_THR, positions)
-        xq_THK = torch.cat([xq_THR, xq_THP], dim=-1)
-        xk_THK = torch.cat([xk_THR, xk_THP], dim=-1)
-        return xq_THK, xk_THK
+        # partial_rope rotates the cache's width: rope.config.dim channels.
+        assert self.rope.config.dim == self.rotary_dim
+        return self.rope.partial_rope(xq_THK, xk_THK, positions)
 
 
 class Qwen35TransformerBlock(TransformerBlock):
@@ -273,7 +328,13 @@ class Qwen35TransformerBlock(TransformerBlock):
             h_TD = self.attention(h_TD, attention_metadata)
         # The residual add reads the attention output with bare ops.
         remat.recompute_needs_tensor(h_TD)
-        x_TD, h_TD = residual_sum_and_norm(x_TD, h_TD, self.ffn_norm)
+        # Exact type: a subclass may normalize differently (GroupedOffsetRMSNorm).
+        if type(self.ffn_norm) is OffsetRMSNorm:
+            x_TD, h_TD = _residual_sum_and_offset_rmsnorm(
+                x_TD, h_TD, self.ffn_norm.weight, eps=self.ffn_norm.eps
+            )
+        else:
+            x_TD, h_TD = residual_sum_and_norm(x_TD, h_TD, self.ffn_norm)
         if isinstance(self.feed_forward, MoE):
             h_TD = self.feed_forward(
                 h_TD,

@@ -20,6 +20,7 @@ import torch
 
 from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
 
@@ -273,6 +274,7 @@ def gather_vision_embeds(
     return fused_TD
 
 
+@kernel_override("scatter_vision_embeds")
 def scatter_vision_embeds(
     inputs_embeds: torch.Tensor,
     *,
@@ -285,6 +287,19 @@ def scatter_vision_embeds(
     ``inputs_embeds`` is left unchanged: it can alias its producer's input,
     e.g. the output of a no-op TP ``Invariant -> Replicate`` gather, which
     autograd does not allow writing in place.
+
+    This is the contract of a ``scatter_vision_embeds`` kernel override. Entry
+    ``i`` of ``vision_positions`` is ``(_, s_i, n_i)`` (Python ints; runs are
+    disjoint) and owns the vision rows ``[o_i, o_i + n_i)``, where ``o_i`` is
+    the sum of ``n`` over the entries before it. The output is a new ``(T, D)``
+    tensor in ``inputs_embeds.dtype``: ``out[s_i + j] = vision_embeds[o_i + j]``
+    cast to that dtype, and ``out[t] = inputs_embeds[t]`` outside the runs.
+    Backward is exact too: ``inputs_embeds`` gets ``grad_out`` with the run rows
+    zeroed, and ``vision_embeds`` gets the run rows of ``grad_out`` in vision
+    row order, cast to ``vision_embeds.dtype`` (this reference sums one
+    zero-padded gradient per run, which turns a -0.0 into +0.0). Raises
+    ``ValueError`` if the runs do not consume exactly ``vision_embeds.shape[0]``
+    rows.
 
     Args:
         inputs_embeds: ``(T, D)`` text embeddings.

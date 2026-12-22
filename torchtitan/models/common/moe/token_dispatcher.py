@@ -12,6 +12,7 @@ import torch
 import torch_remat as remat
 from torch.distributed._functional_collectives import all_to_all_single
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import maybe_set_sparse_mesh, spmd_mesh_group
 from torchtitan.models.base.module import Module
@@ -67,6 +68,7 @@ def _inverse_permutation(perm_R: torch.Tensor) -> torch.Tensor:
     return torch.empty_like(perm_R).scatter_(0, perm_R, positions_R)
 
 
+@kernel_override("moe_weighted_gather_sum")
 def _weighted_gather_sum(
     routed_output_ND: torch.Tensor,
     *,
@@ -74,12 +76,60 @@ def _weighted_gather_sum(
     row_of_route_N: torch.Tensor,
     output_dtype: torch.dtype,
 ) -> torch.Tensor:
-    """Restore router order and round once after summing each token's routes."""
+    """Restore router order and round once after summing each token's routes.
+
+    ``out_TD[t] = sum_k(routed_output_ND[row_of_route_N[t * K + k]] *
+    topk_scores_TK[t, k]).to(output_dtype)``, where ``routed_output_ND`` holds the
+    N = T * K expert outputs in expert-sorted order and ``row_of_route_N`` (a
+    permutation of ``range(N)``) gives the row of route ``t * K + k``. The products
+    and the sum over K are float32, rounded once to ``output_dtype``. Backward
+    returns the gradients of ``routed_output_ND`` and of ``topk_scores_TK`` (the
+    router's gradient).
+
+    This is the contract of a ``moe_weighted_gather_sum`` kernel override.
+    """
     rows_TKD = _PermuteRows.apply(routed_output_ND, row_of_route_N).unflatten(
         0, topk_scores_TK.shape
     )
     # Promote the product without saving a float32 copy of the rows for backward.
     return (rows_TKD * topk_scores_TK.float().unsqueeze(-1)).sum(dim=1).to(output_dtype)
+
+
+@kernel_override("moe_sort_routes_by_expert")
+def _sort_routes_by_expert(
+    x_TD: torch.Tensor,
+    topk_expert_ids_TK: torch.Tensor,
+    *,
+    expert_ids_sort_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Group tokens by expert and record the sorted row for each flat route.
+
+    ``route_indices_experts_sorted_N = argsort(topk_expert_ids_TK.view(-1),
+    stable=True)`` lists the N = T * K routes (route ``t * K + k``) by ascending
+    expert id, ties by ascending route. Returns:
+
+    - ``routed_input_ND[n] = x_TD[route_indices_experts_sorted_N[n] // K]``, in
+      ``x_TD.dtype``;
+    - ``row_of_route_N``, the int64 inverse permutation
+      (``row_of_route_N[route_indices_experts_sorted_N[n]] = n``).
+
+    ``expert_ids_sort_dtype`` is an integer dtype that holds every expert id: it
+    sets the width of the sort keys, not the order.
+
+    Backward returns the gradient of ``x_TD``: ``grad_x_TD[t]`` sums
+    ``grad_routed_input_ND`` over the K rows of token t. The reference (the
+    gather's autograd formula, an accumulating ``index_put``) adds them to zero one
+    row at a time in ascending n, rounding to ``x_TD.dtype`` after each add (on
+    CUDA only for D > 32; for D <= 32 it sums in float32 and rounds once).
+
+    This is the contract of a ``moe_sort_routes_by_expert`` kernel override.
+    """
+    top_k = topk_expert_ids_TK.shape[1]
+    route_indices_experts_sorted_N = torch.argsort(
+        topk_expert_ids_TK.view(-1).to(expert_ids_sort_dtype), stable=True
+    )
+    routed_input_ND = x_TD[route_indices_experts_sorted_N // top_k]
+    return routed_input_ND, _inverse_permutation(route_indices_experts_sorted_N)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -130,18 +180,6 @@ class LocalTokenDispatcher(Module):
     def init_buffer(self) -> None:
         """Initialize backend communication buffers, if any."""
 
-    def _local_reorder(
-        self,
-        x_TD: torch.Tensor,
-        topk_expert_ids_TK: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Group tokens by expert and record the sorted row for each flat route."""
-        route_indices_experts_sorted_N = torch.argsort(
-            topk_expert_ids_TK.view(-1).to(self._expert_ids_sort_dtype), stable=True
-        )
-        routed_input_ND = x_TD[route_indices_experts_sorted_N // self.top_k]
-        return routed_input_ND, _inverse_permutation(route_indices_experts_sorted_N)
-
     def dispatch(
         self,
         x_TD: torch.Tensor,
@@ -165,7 +203,9 @@ class LocalTokenDispatcher(Module):
         """
         num_local_tokens_per_expert_E = routing_map_TE.sum(dim=0)
         # R = N (no EP all-to-all)
-        routed_input_RD, row_of_route_N = self._local_reorder(x_TD, topk_expert_ids_TK)
+        routed_input_RD, row_of_route_N = _sort_routes_by_expert(
+            x_TD, topk_expert_ids_TK, expert_ids_sort_dtype=self._expert_ids_sort_dtype
+        )
         metadata = LocalDispatchMetadata(
             topk_scores_TK=topk_scores_TK,
             row_of_route_N=row_of_route_N,
@@ -466,7 +506,9 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
         the splits come back as CPU tensors.
         """
         # (N, D) where N = T*K; the all-to-all below produces (R, D).
-        routed_input_ND, row_of_route_N = self._local_reorder(x_TD, topk_expert_ids_TK)
+        routed_input_ND, row_of_route_N = _sort_routes_by_expert(
+            x_TD, topk_expert_ids_TK, expert_ids_sort_dtype=self._expert_ids_sort_dtype
+        )
 
         with maybe_set_sparse_mesh():
             ep_group = spmd_mesh_group(MeshAxisName.EP)
@@ -668,6 +710,107 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
         )
 
 
+@kernel_override("moe_permute_and_pad")
+def _permute_and_pad(
+    routed_input_RD: torch.Tensor,
+    num_global_tokens_per_local_expert_E: torch.Tensor,
+    *,
+    ep_size: int,
+    pad_multiple: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Reorder rows from rank-major to expert-major order and pad each expert's group.
+
+    Kernel contract (EP = ``ep_size``, e = local experts, R = input rows):
+
+    - Inputs: ``routed_input_RD`` ``[R, D]`` (bf16 in mixed-precision
+      training), rows grouped rank-major: segment ``(r, j)`` holds the
+      ``num_global_tokens_per_local_expert_E[r * e + j]`` rows that rank r
+      sent to local expert j. ``num_global_tokens_per_local_expert_E`` is an
+      integer ``[EP * e]`` tensor summing to R. With EP = 1 these are the
+      rows of each local expert in expert order.
+    - Group sizes: ``m[j] = round_up(max(sum_r count[r, j], pad_multiple),
+      pad_multiple)``; an expert with no rows still gets ``pad_multiple``.
+    - Outputs: the padded rows ``[P, D]`` in the input dtype, with
+      ``P = round_up(R + e * pad_multiple, pad_multiple)``, a bound on
+      ``sum_j m[j]`` that depends only on the shapes. Expert j's group starts
+      at ``sum_{i < j} m[i]`` and holds its rows from rank 0, 1, ..., EP - 1,
+      each segment in input order, then zero rows up to ``m[j]``; rows after
+      the last group are zero too. The int32 ``[P]`` input row of each output
+      row, -1 for zero rows. The int32 ``[e]`` group sizes ``m``.
+    - Backward: the gradient of ``routed_input_RD`` only.
+      ``grad_input[i] = grad_output[p]`` for the one ``p`` whose input row is
+      ``i``. The reference (autograd of the row gather from the input with a
+      zero row appended, an accumulating ``index_put``) adds each output row's
+      gradient into a zero-filled buffer, so every input row gets
+      ``0 + grad_output[p]`` (a ``-0.0`` becomes ``+0.0``), and the padding
+      rows' gradients all land in the appended row, which is dropped.
+    """
+    # MXFP8 requires groups to be permuted to expert major order AND
+    # padded to nearest multiple of 16.
+    # It also does padding to make sure the number of tokens each expert
+    # gets locally is a multiple of `pad_multiple`.
+    # Note that this will create side effects when wrapping the for-loop
+    # implementation of routed experts, as it does not need padding.
+    from torchao.prototype.moe_training.ep.permute import permute_and_pad
+
+    # ep_size=1 when EP is disabled: permute_and_pad then only pads token
+    # groups (rank-major == expert-major for a single rank).
+    e = num_global_tokens_per_local_expert_E.shape[0] // ep_size
+
+    (
+        _padded_input_shape,
+        routed_input_RD,
+        permuted_indices,
+        num_global_tokens_per_local_expert_padded_e,
+        _group_offsets,
+    ) = permute_and_pad(
+        routed_input_RD,
+        num_global_tokens_per_local_expert_E,
+        ep_size,
+        e,
+        pad_multiple,
+    )
+    return (
+        routed_input_RD,
+        permuted_indices,
+        num_global_tokens_per_local_expert_padded_e,
+    )
+
+
+@kernel_override("moe_unpermute_and_unpad")
+def _unpermute_and_unpad(
+    routed_output_RD: torch.Tensor,
+    permuted_indices: torch.Tensor,
+    *,
+    input_shape: torch.Size,
+) -> torch.Tensor:
+    """Undo torchao's ``permute_and_pad``: restore rank-major order, drop padding.
+
+    Kernel contract (P = padded rows, R = ``input_shape[0]`` rows before
+    the permute, D = ``input_shape[1]``):
+
+    - Inputs: ``routed_output_RD`` ``[P, D]``, the expert outputs in the
+      padded expert-major order (bf16 in mixed-precision training);
+      ``permuted_indices``, the int32 ``[P]`` input row of each padded row
+      from the permute: every row in ``[0, R)`` exactly once, -1 for padding
+      rows; ``input_shape``, ``(R, D)``.
+    - Output ``[R, D]`` in the input dtype:
+      ``out[permuted_indices[p]] = routed_output_RD[p]`` for every ``p``
+      with ``permuted_indices[p] >= 0``. Each output row is written exactly
+      once (a copy, no accumulation); padding rows are dropped.
+    - Backward: the gradient of ``routed_output_RD`` only:
+      ``grad_output[permuted_indices[p]]`` for real rows and zero for padding
+      rows (the reference gathers from the output gradient with a zero row
+      appended).
+    """
+    # permute_and_pad appends a zero sentinel row that padding rows index;
+    # scatter into it too, then strip it.
+    num_rows, *feature_shape = input_shape
+    out_unpermuted_RD = routed_output_RD.new_empty((num_rows + 1, *feature_shape))
+    out_unpermuted_RD[permuted_indices, :] = routed_output_RD
+    return out_unpermuted_RD[:-1]
+
+
 class TorchAOTokenDispatcher(AllToAllTokenDispatcher):
     """Token dispatcher with token group padding for quantized grouped GEMMs.
 
@@ -712,7 +855,9 @@ class TorchAOTokenDispatcher(AllToAllTokenDispatcher):
         # num_local_tokens_per_expert_E is already the
         # full per-expert count.
         num_local_tokens_per_expert_E = routing_map_TE.sum(dim=0)
-        routed_input_ND, row_of_route_N = self._local_reorder(x_TD, topk_expert_ids_TK)
+        routed_input_ND, row_of_route_N = _sort_routes_by_expert(
+            x_TD, topk_expert_ids_TK, expert_ids_sort_dtype=self._expert_ids_sort_dtype
+        )
 
         input_shape = routed_input_ND.shape
         (
@@ -761,44 +906,17 @@ class TorchAOTokenDispatcher(AllToAllTokenDispatcher):
         num_global_tokens_per_local_expert_E,
         ep_size: int,
     ):
-        # MXFP8 requires groups to be permuted to expert major order AND
-        # padded to nearest multiple of 16.
-        # It also does padding to make sure the number of tokens each expert
-        # gets locally is a multiple of `self.pad_multiple`.
-        # Note that this will create side effects when wrapping the for-loop
-        # implementation of routed experts, as it does not need padding.
-        from torchao.prototype.moe_training.ep.permute import permute_and_pad
-
-        # ep_size=1 when EP is disabled: permute_and_pad then only pads token
-        # groups (rank-major == expert-major for a single rank).
-        e = num_global_tokens_per_local_expert_E.shape[0] // ep_size
-
-        (
-            _padded_input_shape,
-            routed_input_RD,
-            permuted_indices,
-            num_global_tokens_per_local_expert_padded_e,
-            _group_offsets,
-        ) = permute_and_pad(
+        return _permute_and_pad(
             routed_input_RD,
             num_global_tokens_per_local_expert_E,
-            ep_size,
-            e,
-            self.pad_multiple,
-        )
-        return (
-            routed_input_RD,
-            permuted_indices,
-            num_global_tokens_per_local_expert_padded_e,
+            ep_size=ep_size,
+            pad_multiple=self.pad_multiple,
         )
 
     def _unpermute(self, routed_output_RD, input_shape, permuted_indices):
-        # permute_and_pad appends a zero sentinel row that padding rows index;
-        # scatter into it too, then strip it.
-        num_rows, *feature_shape = input_shape
-        out_unpermuted_RD = routed_output_RD.new_empty((num_rows + 1, *feature_shape))
-        out_unpermuted_RD[permuted_indices, :] = routed_output_RD
-        return out_unpermuted_RD[:-1]
+        return _unpermute_and_unpad(
+            routed_output_RD, permuted_indices, input_shape=input_shape
+        )
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -17,13 +17,14 @@ import torch_remat as remat
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
 from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.models.base.module import Module
 from torchtitan.models.common import Conv1d, Linear
 
-from .norm import GroupedOffsetRMSNorm
+from .norm import _grouped_offset_rmsnorm_region, GroupedOffsetRMSNorm
 from .row_sharded_embedding import row_sharded_embedding, RowShardedEmbeddingMetadata
 
 # T = packed tokens, N = hash heads, E = embedding dimension,
@@ -125,6 +126,83 @@ class NGramTable(nn.Embedding, Module):
         return row_sharded_embedding(cast(DTensor, self.weight), routing, dtype=dtype)
 
 
+def _mix_hashes(
+    shifted_T: list[torch.Tensor],
+    multipliers_G: torch.Tensor,
+    head_vocab_sizes_N: torch.Tensor,
+    head_offsets_N: torch.Tensor,
+) -> torch.Tensor:
+    ngram_size = multipliers_G.shape[0]
+    heads_per_ngram = head_vocab_sizes_N.shape[0] // (ngram_size - 1)
+    hashes_TN = []
+    mixed_T = shifted_T[0] * multipliers_G[0]
+    for position in range(1, ngram_size):
+        mixed_T = torch.bitwise_xor(
+            mixed_T, shifted_T[position] * multipliers_G[position]
+        )
+        begin = (position - 1) * heads_per_ngram
+        end = begin + heads_per_ngram
+        hashes_TN.append(
+            mixed_T.unsqueeze(-1).remainder(head_vocab_sizes_N[begin:end])
+            + head_offsets_N[begin:end]
+        )
+    return torch.cat(hashes_TN, -1)
+
+
+@kernel_override("ple_hash_ids")
+@local_compile("ple_hash_ids", is_batch_invariant=True, is_bitwise=True)
+def _ple_hash_ids(
+    input_ids_T: torch.Tensor,
+    document_positions_T: torch.Tensor,
+    multipliers_G: torch.Tensor,
+    head_vocab_sizes_N: torch.Tensor,
+    head_offsets_N: torch.Tensor,
+    *,
+    eos_token_id: int,
+) -> torch.Tensor:
+    """Hash each token's document-local n-grams into table rows, ``[T, N]``.
+
+    Padding is hashed like any token. The data pipeline starts padding at
+    document position 0, so it never enters a real document's history;
+    like the GDN layers, PLE does not skip padding inside a document.
+
+    Kernel contract (G = n-gram size, the token itself included, N = hash
+    heads, M = N / (G - 1) heads per n-gram length):
+
+    - Inputs: ``input_ids_T`` ``[T]`` integer token ids;
+      ``document_positions_T`` ``[T]``, each token's position in its document
+      (0 starts one); the ``NGramEmbedding`` buffers ``multipliers_G``
+      (``layer_multipliers``), ``head_vocab_sizes_N``
+      (``ngram_heads_vocab_sizes``) and ``head_offsets_N``
+      (``ngram_heads_offsets``), int64; ``eos_token_id``.
+    - Output: int64 ``[T, N]``. A token's history starts at its document's
+      start or after the last EOS before it, whichever is later; ids before
+      it read as ``eos_token_id``. For n = 2 .. G, ``mixed = XOR over s < n of
+      id[t - s] * multipliers_G[s]`` (int64, wrapping), and head h of length
+      n gives ``mixed % head_vocab_sizes_N[h] + head_offsets_N[h]`` (floor
+      modulo), heads grouped by n.
+    - Backward: none; integer outputs.
+    """
+    ngram_size = multipliers_G.shape[0]
+    input_ids_T = input_ids_T.long()
+    indices_T = torch.arange(input_ids_T.numel(), device=input_ids_T.device)
+    starts_T = document_starts(document_positions_T)
+    eos_T = torch.where(input_ids_T == eos_token_id, indices_T + 1, 0).cummax(0).values
+    previous_eos_T = F.pad(eos_T[:-1], (1, 0))
+    starts_T = torch.maximum(starts_T, previous_eos_T)
+    shifted_T: list[torch.Tensor] = []
+    for shift in range(ngram_size):
+        source_T = indices_T - shift
+        shifted_T.append(
+            torch.where(
+                source_T >= starts_T,
+                input_ids_T[source_T.clamp_min(0)],
+                eos_token_id,
+            )
+        )
+    return _mix_hashes(shifted_T, multipliers_G, head_vocab_sizes_N, head_offsets_N)
+
+
 class NGramEmbedding(Module):
     """Map XOR hashes of document-local token history to lexical embeddings."""
 
@@ -207,52 +285,26 @@ class NGramEmbedding(Module):
             )
         )
 
-    @local_compile("ple_hash_ids", is_batch_invariant=True, is_bitwise=True)
     def hash_ids(
         self, input_ids_T: torch.Tensor, *, document_positions_T: torch.Tensor
     ) -> torch.Tensor:
-        """Hash each token's document-local n-grams into table rows, ``[T, N]``.
-
-        Padding is hashed like any token. The data pipeline starts padding at
-        document position 0, so it never enters a real document's history;
-        like the GDN layers, PLE does not skip padding inside a document.
-        """
-        input_ids_T = input_ids_T.long()
-        indices_T = torch.arange(input_ids_T.numel(), device=input_ids_T.device)
-        starts_T = document_starts(document_positions_T)
-        eos_T = (
-            torch.where(input_ids_T == self.eos_token_id, indices_T + 1, 0)
-            .cummax(0)
-            .values
+        """Hash each token's document-local n-grams into table rows, ``[T, N]``."""
+        return _ple_hash_ids(
+            input_ids_T,
+            document_positions_T,
+            self.layer_multipliers,
+            self.ngram_heads_vocab_sizes,
+            self.ngram_heads_offsets,
+            eos_token_id=self.eos_token_id,
         )
-        previous_eos_T = F.pad(eos_T[:-1], (1, 0))
-        starts_T = torch.maximum(starts_T, previous_eos_T)
-        shifted_T: list[torch.Tensor] = []
-        for shift in range(self.ngram_size):
-            source_T = indices_T - shift
-            shifted_T.append(
-                torch.where(
-                    source_T >= starts_T,
-                    input_ids_T[source_T.clamp_min(0)],
-                    self.eos_token_id,
-                )
-            )
-        return self.mix_hashes(shifted_T)
 
     def mix_hashes(self, shifted_T: list[torch.Tensor]) -> torch.Tensor:
-        hashes_TN = []
-        mixed_T = shifted_T[0] * self.layer_multipliers[0]
-        for position in range(1, self.ngram_size):
-            mixed_T = torch.bitwise_xor(
-                mixed_T, shifted_T[position] * self.layer_multipliers[position]
-            )
-            begin = (position - 1) * self.heads_per_ngram
-            end = begin + self.heads_per_ngram
-            hashes_TN.append(
-                mixed_T.unsqueeze(-1).remainder(self.ngram_heads_vocab_sizes[begin:end])
-                + self.ngram_heads_offsets[begin:end]
-            )
-        return torch.cat(hashes_TN, -1)
+        return _mix_hashes(
+            shifted_T,
+            self.layer_multipliers,
+            self.ngram_heads_vocab_sizes,
+            self.ngram_heads_offsets,
+        )
 
     def forward(
         self,
@@ -292,6 +344,133 @@ class NGramEmbedding(Module):
                 backward_options={"op_dtype": embedding_TNE.dtype},
             )
         return embedding_TNE.flatten(-2)
+
+
+def _grouped_norm_region(
+    norm: GroupedOffsetRMSNorm, x_TC: torch.Tensor
+) -> torch.Tensor:
+    """``norm(x_TC)``, run as its ``offset_rmsnorm`` region without its override."""
+    return _grouped_offset_rmsnorm_region(
+        x_TC, norm.weight, group_size=norm.group_size, eps=norm.eps
+    )
+
+
+def _gate_score(key_TSD: torch.Tensor, query_TSD: torch.Tensor) -> torch.Tensor:
+    return (key_TSD * query_TSD).sum(-1) * key_TSD.shape[-1] ** -0.5
+
+
+def _gated_values(score_TS: torch.Tensor, value_TD: torch.Tensor) -> torch.Tensor:
+    score_TS = score_TS.abs().clamp_min(1e-6).sqrt() * score_TS.sign()
+    return (score_TS.sigmoid().unsqueeze(-1) * value_TD.unsqueeze(-2)).flatten(-2)
+
+
+@kernel_override("ple_gate")
+@local_compile("ple_gate", is_batch_invariant=False, is_bitwise=False)
+def _ple_gate(
+    key_TC: torch.Tensor,
+    x_TC: torch.Tensor,
+    value_TD: torch.Tensor,
+    norm_key_weight_C: torch.Tensor,
+    norm_query_weight_C: torch.Tensor,
+    norm_conv_weight_C: torch.Tensor,
+    *,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gate the lexical value into each stream by a key-query score, and normalize.
+
+    The three norms run the ``offset_rmsnorm`` region without the
+    ``grouped_offset_rmsnorm`` override (no kernel runs inside a still-compiled
+    region), so that region still covers them when this one runs eagerly.
+
+    Kernel contract (D = ``value_TD.shape[-1]``, S = C / D streams):
+
+    - Inputs: ``key_TC`` ``[T, C]``, the key projection of the n-gram
+      embedding; ``x_TC`` ``[T, C]``, the residual streams; ``value_TD``
+      ``[T, D]``, the value projection; all in one dtype, bf16 in
+      mixed-precision training. ``norm_key_weight_C``,
+      ``norm_query_weight_C`` and ``norm_conv_weight_C`` ``[C]``, the weights
+      of ``PLELayer``'s three grouped norms, bf16 under FSDP mixed precision;
+      ``eps``, their shared eps.
+    - Outputs: ``(gated_TC, normed_TC)``, both ``[T, C]`` in the input dtype.
+      With ``norm(y, w)`` the grouped offset RMSNorm over groups of D (see
+      ``_grouped_offset_rmsnorm``), unflattened to ``[T, S, D]``, in the
+      input dtype: ``score_TS = sum_D(norm(key_TC, norm_key_weight_C) *
+      norm(x_TC, norm_query_weight_C)) * D**-0.5``, then ``score_TS =
+      sqrt(max(|score_TS|, 1e-6)) * sign(score_TS)``, ``gated_TC =
+      sigmoid(score_TS)[:, :, None] * value_TD[:, None, :]`` flattened over
+      (S, D), and ``normed_TC = norm(gated_TC, norm_conv_weight_C)``.
+    - Backward: the gradients of the six tensors in their dtypes, autograd's
+      of the ops above; each weight's gradient sums over T in float32.
+    """
+    dim = value_TD.shape[-1]
+    num_streams = key_TC.shape[-1] // dim
+    key_TSD = _grouped_offset_rmsnorm_region(
+        key_TC, norm_key_weight_C, group_size=dim, eps=eps
+    ).unflatten(-1, (num_streams, dim))
+    query_TSD = _grouped_offset_rmsnorm_region(
+        x_TC, norm_query_weight_C, group_size=dim, eps=eps
+    ).unflatten(-1, (num_streams, dim))
+    gated_TC = _gated_values(_gate_score(key_TSD, query_TSD), value_TD)
+    return gated_TC, _grouped_offset_rmsnorm_region(
+        gated_TC, norm_conv_weight_C, group_size=dim, eps=eps
+    )
+
+
+def _conv_shifts(kernel_size: int, dilation: int) -> list[int]:
+    """Each PLE convolution tap's distance back, in tokens, oldest tap first."""
+    return [(kernel_size - 1 - tap) * dilation for tap in range(kernel_size)]
+
+
+def _conv_output(
+    gated_TC: torch.Tensor, taps_TC: list[torch.Tensor], conv_weight_C1W: torch.Tensor
+) -> torch.Tensor:
+    conv_TC = torch.zeros_like(gated_TC, dtype=torch.float32)
+    # Cross-correlation's last coefficient multiplies the current token.
+    for tap, shifted_TC in enumerate(taps_TC):
+        conv_TC = conv_TC + shifted_TC * conv_weight_C1W[:, 0, tap].float()
+    return gated_TC + F.silu(conv_TC.to(gated_TC.dtype))
+
+
+@kernel_override("ple_conv")
+@local_compile("ple_conv", is_batch_invariant=True, is_bitwise=False)
+def _ple_conv(
+    gated_TC: torch.Tensor,
+    normed_TC: torch.Tensor,
+    document_positions_T: torch.Tensor,
+    conv_weight_C1W: torch.Tensor,
+    *,
+    dilation: int,
+) -> torch.Tensor:
+    """Add the dilated causal depthwise convolution of the normalized gated values.
+
+    Kernel contract (C = S * D channels, W = kernel width):
+
+    - Inputs: ``gated_TC`` and ``normed_TC`` ``[T, C]`` in one dtype, bf16 in
+      mixed-precision training (the gated lexical values and their grouped
+      norm); ``document_positions_T`` int64 ``[T]``, each token's
+      position in its document; ``conv_weight_C1W`` ``[C, 1, W]``, the
+      ``PLELayer.conv1d`` weight; ``dilation``, the distance between taps.
+    - Output: ``[T, C]`` in ``gated_TC.dtype``. With ``shift_w = (W - 1 - w)
+      * dilation``, ``conv_TC[t] = sum_w normed_TC[t - shift_w].float() *
+      conv_weight_C1W[:, 0, w].float()``, added tap by tap in float32 from
+      ``w = 0``, where a tap before the token's document start (the last
+      ``document_positions_T == 0`` at or before it, index 0 if none) is
+      zero; the output is ``gated_TC + silu(conv_TC rounded to the dtype)``.
+    - Backward: the gradients of ``gated_TC``, ``normed_TC`` and
+      ``conv_weight_C1W`` in their dtypes; ``document_positions_T`` takes
+      none. The weight's gradient sums over tokens.
+    """
+    indices_T = torch.arange(gated_TC.shape[0], device=gated_TC.device)
+    starts_T = document_starts(document_positions_T)
+    taps_TC = []
+    # Reset every shift at document boundaries, including under packed PP/SP.
+    for shift in _conv_shifts(conv_weight_C1W.shape[-1], dilation):
+        source_T = indices_T - shift
+        taps_TC.append(
+            normed_TC[source_T.clamp_min(0)].float()
+            * (source_T >= starts_T).unsqueeze(-1)
+        )
+    return _conv_output(gated_TC, taps_TC, conv_weight_C1W)
 
 
 class PLELayer(Module):
@@ -349,54 +528,68 @@ class PLELayer(Module):
             normed_TC = normed_TC * (~padding_mask_T).unsqueeze(-1)
         return self._conv(gated_TC, normed_TC, document_positions_T)
 
-    @local_compile("ple_gate", is_batch_invariant=False, is_bitwise=False)
     def gate(
         self, key_TC: torch.Tensor, x_TC: torch.Tensor, value_TD: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.gate_apply(self.gate_score(key_TC, x_TC), value_TD)
+        norms = (self.norm_key, self.norm_query, self.norm_conv)
+        eps = self.norm_key.eps
+        # _ple_gate runs GroupedOffsetRMSNorm's ops over groups of D with one eps.
+        if any(
+            type(norm) is not GroupedOffsetRMSNorm
+            or norm.group_size != self.dim
+            or norm.eps != eps
+            for norm in norms
+        ):
+            raise ValueError(
+                "PLELayer's norm_key, norm_query and norm_conv must be "
+                f"GroupedOffsetRMSNorm with group_size {self.dim} and one eps; got "
+                f"{[(type(n).__name__, n.group_size, n.eps) for n in norms]}"
+            )
+        return _ple_gate(
+            key_TC,
+            x_TC,
+            value_TD,
+            self.norm_key.weight,
+            self.norm_query.weight,
+            self.norm_conv.weight,
+            eps=eps,
+        )
 
+    # The generator runs gate_score and gate_apply in its own ple_gate regions, so
+    # they call the norms' region, not the grouped_offset_rmsnorm override.
     def gate_score(self, key_TC: torch.Tensor, x_TC: torch.Tensor) -> torch.Tensor:
-        key_TSD = self.norm_key(key_TC).unflatten(-1, (self.num_streams, self.dim))
-        query_TSD = self.norm_query(x_TC).unflatten(-1, (self.num_streams, self.dim))
-        return (key_TSD * query_TSD).sum(-1) * self.dim**-0.5
+        key_TSD = _grouped_norm_region(self.norm_key, key_TC).unflatten(
+            -1, (self.num_streams, self.dim)
+        )
+        query_TSD = _grouped_norm_region(self.norm_query, x_TC).unflatten(
+            -1, (self.num_streams, self.dim)
+        )
+        return _gate_score(key_TSD, query_TSD)
 
     def gate_apply(
         self, score_TS: torch.Tensor, value_TD: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        score_TS = score_TS.abs().clamp_min(1e-6).sqrt() * score_TS.sign()
-        gated_TC = (score_TS.sigmoid().unsqueeze(-1) * value_TD.unsqueeze(-2)).flatten(
-            -2
-        )
-        return gated_TC, self.norm_conv(gated_TC)
+        gated_TC = _gated_values(score_TS, value_TD)
+        return gated_TC, _grouped_norm_region(self.norm_conv, gated_TC)
 
-    @local_compile("ple_conv", is_batch_invariant=True, is_bitwise=False)
     def _conv(
         self,
         gated_TC: torch.Tensor,
         normed_TC: torch.Tensor,
         document_positions_T: torch.Tensor,
     ) -> torch.Tensor:
-        indices_T = torch.arange(gated_TC.shape[0], device=gated_TC.device)
-        starts_T = document_starts(document_positions_T)
-        taps_TC = []
-        # Reset every shift at document boundaries, including under packed PP/SP.
-        for shift in self.conv_shifts():
-            source_T = indices_T - shift
-            taps_TC.append(
-                normed_TC[source_T.clamp_min(0)].float()
-                * (source_T >= starts_T).unsqueeze(-1)
-            )
-        return self.conv_output(gated_TC, taps_TC)
+        return _ple_conv(
+            gated_TC,
+            normed_TC,
+            document_positions_T,
+            self.conv1d.weight,
+            dilation=self.dilation,
+        )
 
     def conv_shifts(self) -> list[int]:
-        kernel_size = self.conv1d.kernel_size[0]
-        return [(kernel_size - 1 - tap) * self.dilation for tap in range(kernel_size)]
+        return _conv_shifts(self.conv1d.kernel_size[0], self.dilation)
 
     def conv_output(
         self, gated_TC: torch.Tensor, taps_TC: list[torch.Tensor]
     ) -> torch.Tensor:
-        conv_TC = torch.zeros_like(gated_TC, dtype=torch.float32)
-        # Cross-correlation's last coefficient multiplies the current token.
-        for tap, shifted_TC in enumerate(taps_TC):
-            conv_TC = conv_TC + shifted_TC * self.conv1d.weight[:, 0, tap].float()
-        return gated_TC + F.silu(conv_TC.to(gated_TC.dtype))
+        return _conv_output(gated_TC, taps_TC, self.conv1d.weight)
