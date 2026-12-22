@@ -21,6 +21,7 @@ from torch.nn.attention.flex_attention import (
 )
 from torch.utils.checkpoint import checkpoint
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import compile
 from torchtitan.models.common.attention import (
     Attention,
@@ -43,13 +44,10 @@ _LOG_SCALING_ALPHA = 0.1
 _RMS_NORM_EPS = 1e-6
 
 
-@spmd.local_map(in_types=(_LOCAL_TOKENS, None, _LOCAL_TOKENS), out_types=_LOCAL_TOKENS)
-def _causal_windows(
+def _local_causal_windows(
     x_TD: torch.Tensor, kernel_size: int, positions_T: torch.Tensor
 ) -> torch.Tensor:
     """Gather each document's causal window, oldest tap first, with zero left padding."""
-    # A saved projection must be available to the bare ops that form its taps.
-    remat.recompute_needs_tensor(x_TD)
     windows_TDK = F.pad(x_TD.float(), (0, 0, kernel_size - 1, 0)).unfold(
         0, kernel_size, 1
     )
@@ -57,28 +55,103 @@ def _causal_windows(
     return windows_TDK.masked_fill(lags_K > positions_T[:, None, None], 0)
 
 
-def short_convolution(
+@spmd.local_map(in_types=(_LOCAL_TOKENS, None, _LOCAL_TOKENS), out_types=_LOCAL_TOKENS)
+def _causal_windows(
+    x_TD: torch.Tensor, kernel_size: int, positions_T: torch.Tensor
+) -> torch.Tensor:
+    # A saved projection must be available to the bare ops that form its taps.
+    remat.recompute_needs_tensor(x_TD)
+    return _local_causal_windows(x_TD, kernel_size, positions_T)
+
+
+@kernel_override("inkling2_short_convolution")
+def _local_short_convolution(
     x_TD: torch.Tensor, weight_DCK: torch.Tensor, positions_T: torch.Tensor
 ) -> torch.Tensor:
-    """Apply residual depthwise causal convolution to packed, zero-based documents."""
+    """Residual depthwise causal convolution of one rank's packed documents.
+
+    The ``inkling2_short_convolution`` kernel override point.
+    ``short_convolution`` calls it inside its ``spmd.local_map`` region, after
+    the remat annotation, so a kernel receives plain local tensors:
+
+    - ``x_TD``: [T, D] packed tokens of this rank; its dtype is the output's.
+    - ``weight_DCK``: [D, 1, K] depthwise taps, oldest first, replicated.
+    - ``positions_T``: [T] integer position of each token in its document.
+
+    With ``xf = x_TD.float()`` and ``wf = weight_DCK[:, 0].float()``::
+
+        win[t, d, k] = xf[t - K + 1 + k, d], or 0 where K - 1 - k > positions_T[t]
+                       (a tap before the token's document) or t - K + 1 + k < 0
+        out[t, d] = (sum_k win[t, d, k] * wf[d, k] + xf[t, d]) / sqrt(K + 1)
+
+    rounded once to ``x_TD.dtype``. Products, sum, residual add and scale are
+    float32, without FMA contraction. Eager CUDA sums the K = 4 products as
+    ``(p0 + p2) + (p1 + p3)`` and multiplies by the float32 reciprocal
+    ``1 / float32(sqrt(K + 1))`` instead of dividing; eager CPU sums left to
+    right and divides. Backward returns the gradients of ``x_TD`` and
+    ``weight_DCK`` in their dtypes; eager rounds the residual and the tap
+    contributions to the ``x_TD`` gradient to its dtype separately, then adds
+    them.
+    """
     kernel_size = weight_DCK.size(-1)
-    windows_TDK = _causal_windows(x_TD, kernel_size, positions_T)
+    windows_TDK = _local_causal_windows(x_TD, kernel_size, positions_T)
     conv_TD = (windows_TDK * weight_DCK[:, 0, :].float()).sum(-1)
     return ((conv_TD + x_TD.float()) / math.sqrt(kernel_size + 1)).to(x_TD.dtype)
 
 
-def _dynamic_convolution(
+@spmd.local_map(
+    in_types=(_LOCAL_TOKENS, {"dp": spmd.R}, _LOCAL_TOKENS), out_types=_LOCAL_TOKENS
+)
+def short_convolution(
+    x_TD: torch.Tensor, weight_DCK: torch.Tensor, positions_T: torch.Tensor
+) -> torch.Tensor:
+    """Apply residual depthwise causal convolution to packed, zero-based documents."""
+    # A saved input must be available to the bare ops (or kernel) that read it.
+    remat.recompute_needs_tensor(x_TD)
+    return _local_short_convolution(x_TD, weight_DCK, positions_T)
+
+
+@kernel_override("inkling2_dynamic_convolution")
+def _local_dynamic_convolution(
     x_TD: torch.Tensor,
     static_KD: torch.Tensor,
     taps_TJK: torch.Tensor,
     positions_T: torch.Tensor,
 ) -> torch.Tensor:
-    """Combine per-channel static taps with per-token, per-KV-head taps."""
-    remat.recompute_needs_tensor(taps_TJK)
+    """Residual causal convolution with static plus per-token taps, on one rank.
+
+    The ``inkling2_dynamic_convolution`` kernel override point (full-attention
+    keys and values). ``_dynamic_convolution`` calls it inside its
+    ``spmd.local_map`` region, after the remat annotation, so a kernel
+    receives plain local tensors:
+
+    - ``x_TD``: [T, D] packed tokens of this rank, D = J * N; its dtype is the
+      output's.
+    - ``static_KD``: [K, D] per-channel taps, replicated.
+    - ``taps_TJK``: [T, J, K] per-token, per-KV-head taps.
+    - ``positions_T``: [T] integer position of each token in its document.
+
+    Taps are in lag order (l = 0 is the current token). With
+    ``xf = x_TD.float()``::
+
+        w[t, d, l] = static_KD[l, d].float() + taps_TJK[t, d // N, l].float()
+        win[t, d, l] = xf[t - l, d], or 0 where l > positions_T[t] (a tap
+                       before the token's document) or t - l < 0
+        out[t, d] = (sum_l win[t, d, l] * w[t, d, l] + xf[t, d]) / sqrt(2 * K + 1)
+
+    rounded once to ``x_TD.dtype``. The tap sums, products, sum, residual add
+    and scale are float32, without FMA contraction. Eager CUDA sums the K = 4
+    products as ``(p0 + p2) + (p1 + p3)`` (by lag) and multiplies by the
+    float32 reciprocal ``1 / float32(sqrt(2 * K + 1))`` instead of dividing;
+    eager CPU sums left to right and divides. Backward returns the gradients of
+    ``x_TD``, ``static_KD`` and ``taps_TJK`` in their dtypes; eager rounds the
+    residual and the tap contributions to the ``x_TD`` gradient to its dtype
+    separately, then adds them.
+    """
     _, num_heads, kernel_size = taps_TJK.shape
     # Dynamic taps use lag order (current token first), unlike conv1d weights.
     windows_TJNK = (
-        _causal_windows(x_TD, kernel_size, positions_T)
+        _local_causal_windows(x_TD, kernel_size, positions_T)
         .flip(-1)
         .unflatten(1, (num_heads, -1))
     )
@@ -89,9 +162,44 @@ def _dynamic_convolution(
     return ((conv_TD + x_TD.float()) / math.sqrt(2 * kernel_size + 1)).to(x_TD.dtype)
 
 
-def _clip(x: torch.Tensor, threshold: float) -> torch.Tensor:
-    norm = torch.linalg.vector_norm(x, dim=-1, keepdim=True)
-    return x * (threshold / (norm + 1e-6)).clamp(max=1.0)
+@spmd.local_map(
+    in_types=(_LOCAL_TOKENS, {"dp": spmd.R}, _LOCAL_TOKENS, _LOCAL_TOKENS),
+    out_types=_LOCAL_TOKENS,
+)
+def _dynamic_convolution(
+    x_TD: torch.Tensor,
+    static_KD: torch.Tensor,
+    taps_TJK: torch.Tensor,
+    positions_T: torch.Tensor,
+) -> torch.Tensor:
+    """Combine per-channel static taps with per-token, per-KV-head taps."""
+    # Saved projections must be available to the bare ops (or kernel) that read
+    # them.
+    remat.recompute_needs_tensor(taps_TJK, x_TD)
+    return _local_dynamic_convolution(x_TD, static_KD, taps_TJK, positions_T)
+
+
+@kernel_override("inkling2_l2_clip")
+def _clip(
+    x: torch.Tensor, threshold: float, *, scale: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Scale ``x``, then clip the L2 norm over its last dim to ``threshold``.
+
+    The ``inkling2_l2_clip`` kernel override point, for queries (scaled by
+    ``q_scale``), relative states (scaled by ``rel_scale``) and keys
+    (unscaled). ``x`` is [T, heads, width] and ``scale`` is [heads, width] or
+    None. With ``y = x.float() * scale.float()``, or ``y = x.float()``::
+
+        out = y * min(1, threshold * reciprocal(norm(y) + 1e-6))
+
+    rounded once to ``x.dtype``. The L2 norm (eager:
+    ``torch.linalg.vector_norm``), reciprocal, clamp and products are float32;
+    eager computes ``threshold / t`` as ``reciprocal(t) * threshold``.
+    Backward returns the gradients of ``x`` and ``scale`` in their dtypes.
+    """
+    y = x.float() if scale is None else x.float() * scale.float()
+    norm = torch.linalg.vector_norm(y, dim=-1, keepdim=True)
+    return (y * (threshold / (norm + 1e-6)).clamp(max=1.0)).to(x.dtype)
 
 
 def _projected_flex_attention(
@@ -267,12 +375,8 @@ class Inkling2Attention(Attention):
         q_THN = self.wq(q_TD).unflatten(-1, (c.n_heads, c.head_dim))
         r_THR = self.wr(q_TD).unflatten(-1, (c.n_heads, c.d_rel))
         remat.recompute_needs_tensor(q_THN, r_THR)
-        q_THN = _clip(q_THN.float() * self.q_scale.float(), c.qk_l2_clip_threshold).to(
-            q_THN.dtype
-        )
-        r_THR = _clip(
-            r_THR.float() * self.rel_scale.float(), c.rel_l2_clip_threshold
-        ).to(r_THR.dtype)
+        q_THN = _clip(q_THN, c.qk_l2_clip_threshold, scale=self.q_scale)
+        r_THR = _clip(r_THR, c.rel_l2_clip_threshold, scale=self.rel_scale)
         k_proj_TD = self.wk(k_TD)
         v_proj_TD = self.wv(v_TD)
         if self.wk_taps is not None and self.wv_taps is not None:
@@ -300,7 +404,7 @@ class Inkling2Attention(Attention):
             k_proj_TD = short_convolution(k_proj_TD, self.k_conv_weight, positions)
             v_proj_TD = short_convolution(v_proj_TD, self.v_conv_weight, positions)
         k_TJN = k_proj_TD.unflatten(-1, (c.n_kv_heads, c.head_dim))
-        k_TJN = _clip(k_TJN.float(), c.qk_l2_clip_threshold).to(k_TJN.dtype)
+        k_TJN = _clip(k_TJN, c.qk_l2_clip_threshold)
         v_TJN = F.rms_norm(
             v_proj_TD.unflatten(-1, (c.n_kv_heads, c.head_dim)),
             (c.head_dim,),

@@ -17,6 +17,7 @@ from torch import nn
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.activation_remat import ActivationRematConfig
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.models.common.attention import (
@@ -36,14 +37,45 @@ from torchtitan.models.common.rope import RoPE
 
 from .state_dict_adapter import GptOssStateDictAdapter
 
+# Shape suffix legend: T = tokens, H = attention heads, V = value head dim.
 
+
+@kernel_override("gpt_oss_attention_sink_rescale")
 def apply_attention_sink_rescale(
-    out: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor
+    out_THV: torch.Tensor, lse_TH: torch.Tensor, sinks_H: torch.Tensor
 ) -> torch.Tensor:
-    """Rescale attention output by the learned per-head sink term."""
-    sinks = sinks.view(*([1] * (lse.ndim - 1)), -1)
-    sink_scale = torch.sigmoid(lse - sinks).unsqueeze(-1)
-    return out * sink_scale.to(out.dtype)
+    """Rescale attention output by the learned per-head sink term.
+
+    Computes ``out_THV * sigmoid(lse_TH - sinks_H)[:, :, None]``: a sink logit in
+    each head's softmax denominator scales that head's output by
+    ``exp(lse) / (exp(lse) + exp(sink))``.
+
+    Args:
+        out_THV: Attention output ``[T, H, V]`` in the activation dtype (bf16 in
+            the bf16 recipes). Contiguous from the varlen and flex backends
+            (flex keeps q's token-major layout).
+        lse_TH: Log-sum-exp ``[T, H]``, fp32, a transposed view of the attention
+            kernel's ``[H, T]`` LSE. Requires grad in training: its gradient
+            reaches q and k through the attention backward.
+        sinks_H: Sink logits ``[H]``, the ``sinks`` parameter: bf16 under FSDP
+            mixed precision, else fp32.
+
+    H is the local head count under TP (``sinks`` is sharded over heads). Called
+    once per layer; under CP with varlen attention and the head-tail load
+    balancer, once per query chunk (twice per layer).
+
+    Rounding: ``lse_TH - sinks_H`` and the sigmoid run in fp32; the scale is
+    rounded to ``out_THV``'s dtype and multiplies ``out_THV`` in that dtype.
+    Backward returns the gradients of all three inputs: ``grad * scale`` for
+    ``out_THV``; for ``lse_TH``, ``(grad * out_THV).sum(-1)`` in ``out_THV``'s
+    dtype, then fp32 through the sigmoid; for ``sinks_H``, minus the ``lse_TH``
+    gradient summed over T in fp32, cast to ``sinks_H``'s dtype.
+
+    Returns:
+        ``[T, H, V]`` in ``out_THV``'s dtype.
+    """
+    sink_scale_TH1 = torch.sigmoid(lse_TH - sinks_H.view(1, -1)).unsqueeze(-1)
+    return out_THV * sink_scale_TH1.to(out_THV.dtype)
 
 
 class GptOssAttention(Attention):

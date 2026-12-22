@@ -17,6 +17,7 @@ import torch_remat as remat
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.activation_remat import ActivationRematConfig
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile, LocalCompileConfig
 from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
 from torchtitan.distributed.spmd_types import (
@@ -201,6 +202,45 @@ class MuseGlimmerTransformerBlock(TransformerBlock):
         )(h, self.post_ffn_norm(ffn_out))
 
 
+# TODO(ruisizhang123): the compiled bwd still computes
+# dz * temp * (1 - tanh^2) * (1/temp) * mult (4 fp32 roundings). A custom
+# autograd.Function bwd (recompute tanh from the saved bf16 logits) can cancel
+# temp * (1/temp) into dz * mult * (1 - tanh^2) (2 roundings).
+@kernel_override("muse_glimmer_logit_postprocess")
+@local_compile(
+    "muse_glimmer_logit_postprocess", is_batch_invariant=True, is_bitwise=False
+)
+def _postprocess_logits(
+    logits_TV: torch.Tensor,
+    *,
+    output_multiplier: float,
+    output_soft_cap_temp: float | None,
+) -> torch.Tensor:
+    """Scale and soft-cap the LM head's logits in fp32.
+
+    ``temp * tanh(fp32(logits_TV) * output_multiplier / temp)``, or
+    ``fp32(logits_TV) * output_multiplier`` when ``output_soft_cap_temp`` is
+    None.
+
+    Kernel contract (T = tokens, V = vocab, a TP shard of it under loss
+    parallelism):
+
+    - Input: ``logits_TV`` ``[T, V]``, the LM head's output (bf16 in
+      mixed-precision training).
+    - Output: float32 ``[T, V]``. The upcast, multiply, divide, tanh and
+      product with ``temp`` are float32, in that order.
+    - Backward: the gradient of ``logits_TV`` in its dtype.
+    """
+    logits_TV = logits_TV.float()
+    if output_soft_cap_temp is not None:
+        logits_TV = output_soft_cap_temp * torch.tanh(
+            logits_TV * output_multiplier / output_soft_cap_temp
+        )
+    else:
+        logits_TV = logits_TV * output_multiplier
+    return logits_TV
+
+
 class SoftCappedLinear(Linear):
     """Output head that applies Muse Glimmer's output multiplier and optional tanh
     soft-cap on top of a plain linear projection.
@@ -223,22 +263,12 @@ class SoftCappedLinear(Linear):
         self.output_multiplier = config.output_multiplier
         self.output_soft_cap_temp = config.output_soft_cap_temp
 
-    # TODO(ruisizhang123): the compiled bwd still computes
-    # dz * temp * (1 - tanh^2) * (1/temp) * mult (4 fp32 roundings). A custom
-    # autograd.Function bwd (recompute tanh from the saved bf16 logits) can cancel
-    # temp * (1/temp) into dz * mult * (1 - tanh^2) (2 roundings).
-    @local_compile(
-        "muse_glimmer_logit_postprocess", is_batch_invariant=True, is_bitwise=False
-    )
     def postprocess_logits(self, logits: torch.Tensor) -> torch.Tensor:
-        logits = logits.float()
-        if self.output_soft_cap_temp is not None:
-            logits = self.output_soft_cap_temp * torch.tanh(
-                logits * self.output_multiplier / self.output_soft_cap_temp
-            )
-        else:
-            logits = logits * self.output_multiplier
-        return logits
+        return _postprocess_logits(
+            logits,
+            output_multiplier=self.output_multiplier,
+            output_soft_cap_temp=self.output_soft_cap_temp,
+        )
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         return self.postprocess_logits(super().forward(input))

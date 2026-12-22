@@ -20,6 +20,7 @@ from torch.optim import Optimizer
 
 from torchtitan.distributed import ParallelismContext
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import (
@@ -218,6 +219,35 @@ class RoutedExperts(Module):
         return out_TD
 
 
+@kernel_override("moe_router_topk")
+def _topk_experts(
+    scores_TE: torch.Tensor,
+    expert_bias_E: torch.Tensor | None,
+    *,
+    top_k: int,
+) -> torch.Tensor:
+    """Pick each token's top-k experts by biased score.
+
+    ``s_TE = scores_TE + expert_bias_E`` (``scores_TE`` alone without a bias; the
+    router passes float32 for both). Returns the int64 ids ``(T, K)`` of the
+    K = ``top_k`` largest ``s`` in each row.
+
+    This is ``torch.topk(..., sorted=False)``. On CUDA it breaks ties at the k-th
+    value toward the smaller index and returns the ids above the k-th value in
+    ascending order, followed by the ids equal to it. Route ``t * K + k`` follows
+    this column order and the MoE combine sums a token's routes in it, so a kernel
+    that picks the same experts in another order changes the combine's rounding.
+
+    Forward only: the ids carry no gradient.
+
+    This is the contract of a ``moe_router_topk`` kernel override.
+    """
+    scores_for_choice_TE = (
+        scores_TE if expert_bias_E is None else scores_TE + expert_bias_E
+    )
+    return torch.topk(scores_for_choice_TE, k=top_k, dim=-1, sorted=False).indices
+
+
 class TokenChoiceTopKRouter(Module):
     """This class implements token-choice routing. In token-choice top-K routing, each token is
     routed to top K experts based on the router scores.
@@ -272,12 +302,7 @@ class TokenChoiceTopKRouter(Module):
         expert_bias_E: torch.Tensor | None = None,
         **router_kwargs,
     ) -> torch.Tensor:
-        scores_for_choice_TE = (
-            scores_TE if expert_bias_E is None else scores_TE + expert_bias_E
-        )
-        return torch.topk(
-            scores_for_choice_TE, k=self.top_k, dim=-1, sorted=False
-        ).indices
+        return _topk_experts(scores_TE, expert_bias_E, top_k=self.top_k)
 
     def forward(
         self,
@@ -544,13 +569,29 @@ class QuantileBalancer(Module):
             )
 
 
+@kernel_override("microbatch_load_balance_local_stats")
 @local_compile("moe_aux_loss", is_batch_invariant=False, is_bitwise=False)
 def _microbatch_load_balance_local_stats(
     scores_TE: torch.Tensor,
     routing_map_TE: torch.Tensor,
     padding_mask_T: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute local counts and score sums without a compiled ``[T, E]`` temporary."""
+    """Compute local counts and score sums without a compiled ``[T, E]`` temporary.
+
+    Kernel contract:
+
+    - Inputs: ``scores_TE`` ``[T, E]`` float32, the non-negative router
+      scores; ``routing_map_TE`` ``[T, E]`` bool, the routing map with padding
+      already masked out; ``padding_mask_T`` ``[T]`` bool, True for padding
+      tokens, or None.
+    - Outputs: ``(counts_E, prob_sums_E)``, ``[E]`` each in the scores'
+      dtype. ``counts_E = sum_t routing_map_TE``; ``prob_sums_E = sum_t
+      s_TE / max(sum_e |s_TE|, 1e-12)`` (``F.normalize(p=1)``) over the tokens
+      that aren't padding. Both are local sums over this rank's tokens; the
+      caller all-reduces them.
+    - Backward: ``counts_E`` takes no gradient; ``prob_sums_E`` sends
+      ``scores_TE`` the gradient of the L1 normalization, zero on padding rows.
+    """
     counts_E = routing_map_TE.to(scores_TE.dtype).sum(dim=0)
     probs_TE = F.normalize(scores_TE, p=1, dim=-1)
     if padding_mask_T is not None:

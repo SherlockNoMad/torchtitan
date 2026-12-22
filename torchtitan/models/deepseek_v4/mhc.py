@@ -10,7 +10,63 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.models.base.module import Module
+
+
+@kernel_override("deepseek_v4_hc_split_sinkhorn")
+def _hc_split_sinkhorn(
+    mixes: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    *,
+    hc_mult: int,
+    sinkhorn_iters: int,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Split HC mixing logits into pre, post, and Sinkhorn-normalized comb weights.
+
+    Kernel contract (M = hc_mult, C = (2 + M) * M), everything in float32:
+
+    - Inputs: ``mixes`` ``[T, C]``, ``hc_scale`` ``[3]``, ``hc_base`` ``[C]``
+      (the latter two are ``HcPre`` parameters).
+    - Outputs, with ``a, b, c = mixes.split([M, M, M * M], -1)``:
+      ``pre = sigmoid(a * hc_scale[0] + hc_base[:M]) + eps`` ``[T, M]``;
+      ``post = 2 * sigmoid(b * hc_scale[1] + hc_base[M:2M])`` ``[T, M]``;
+      ``comb`` ``[T, M, M]``: ``z = c.view(T, M, M) * hc_scale[2] +
+      hc_base[2M:].view(M, M)``, then ``comb = softmax(z, -1) + eps``, a column
+      normalization ``comb = comb / (comb.sum(-2, keepdim=True) + eps)``, then
+      ``sinkhorn_iters - 1`` rounds of a row normalization (``sum(-1)``)
+      followed by a column normalization (``sum(-2)``), each dividing by the
+      sum plus ``eps``.
+    - Backward: gradients for ``mixes`` ``[T, C]`` and for the parameters
+      ``hc_scale`` ``[3]`` and ``hc_base`` ``[C]``, which sum over all T tokens.
+    """
+    pre, post, comb = mixes.split([hc_mult, hc_mult, hc_mult * hc_mult], dim=-1)
+    comb = comb.unflatten(-1, (hc_mult, hc_mult))
+
+    pre = (
+        torch.sigmoid(
+            pre * hc_scale[0] + hc_base[:hc_mult].view(*([1] * (pre.ndim - 1)), hc_mult)
+        )
+        + eps
+    )
+    post = 2 * torch.sigmoid(
+        post * hc_scale[1]
+        + hc_base[hc_mult : 2 * hc_mult].view(*([1] * (post.ndim - 1)), hc_mult)
+    )
+    comb = comb * hc_scale[2] + hc_base[2 * hc_mult :].view(
+        *([1] * (comb.ndim - 2)), hc_mult, hc_mult
+    )
+
+    # Same as the reference kernel: eps goes after the softmax, not in its denominator.
+    # https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/60d8d70770c6776ff598c94bb586a859a38244f1/inference/kernel.py#L401
+    comb = torch.softmax(comb, dim=-1) + eps
+    comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
+    for _ in range(sinkhorn_iters - 1):
+        comb = comb / (comb.sum(dim=-1, keepdim=True) + eps)
+        comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
+    return pre, post, comb
 
 
 class HcSplitSinkhorn(Module):
@@ -40,33 +96,58 @@ class HcSplitSinkhorn(Module):
             ``pre`` and ``post`` tensors of shape ``[T, hc_mult]`` and
             ``comb`` of shape ``[T, hc_mult, hc_mult]``.
         """
-        hc_mult = self.hc_mult
-        pre, post, comb = mixes.split([hc_mult, hc_mult, hc_mult * hc_mult], dim=-1)
-        comb = comb.unflatten(-1, (hc_mult, hc_mult))
-
-        pre = (
-            torch.sigmoid(
-                pre * hc_scale[0]
-                + hc_base[:hc_mult].view(*([1] * (pre.ndim - 1)), hc_mult)
-            )
-            + self.eps
-        )
-        post = 2 * torch.sigmoid(
-            post * hc_scale[1]
-            + hc_base[hc_mult : 2 * hc_mult].view(*([1] * (post.ndim - 1)), hc_mult)
-        )
-        comb = comb * hc_scale[2] + hc_base[2 * hc_mult :].view(
-            *([1] * (comb.ndim - 2)), hc_mult, hc_mult
+        return _hc_split_sinkhorn(
+            mixes,
+            hc_scale,
+            hc_base,
+            hc_mult=self.hc_mult,
+            sinkhorn_iters=self.sinkhorn_iters,
+            eps=self.eps,
         )
 
-        # Same as the reference kernel: eps goes after the softmax, not in its denominator.
-        # https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/60d8d70770c6776ff598c94bb586a859a38244f1/inference/kernel.py#L401
-        comb = torch.softmax(comb, dim=-1) + self.eps
-        comb = comb / (comb.sum(dim=-2, keepdim=True) + self.eps)
-        for _ in range(self.sinkhorn_iters - 1):
-            comb = comb / (comb.sum(dim=-1, keepdim=True) + self.eps)
-            comb = comb / (comb.sum(dim=-2, keepdim=True) + self.eps)
-        return pre, post, comb
+
+@kernel_override("deepseek_v4_hc_pre_mixes")
+def _hc_pre_mixes(
+    x: torch.Tensor, hc_fn: torch.Tensor, *, norm_eps: float
+) -> torch.Tensor:
+    """HC mixing logits: the projection of the RMS-normalized flattened branches.
+
+    ``mixes = (x @ hc_fn.T) * rsqrt(mean(x * x, -1) + norm_eps)``
+
+    Kernel contract (M = hc_mult, F = M * D, C = (2 + M) * M), everything in
+    float32:
+
+    - Inputs: ``x`` ``[T, F]``, the HC branches flattened and cast to float32
+      by the caller; ``hc_fn`` ``[C, F]``, an ``HcPre`` parameter.
+    - Output: ``mixes`` ``[T, C]``. The RMS scale multiplies the GEMM output
+      (it is not applied to ``x`` first).
+    - Backward: with ``r = rsqrt(mean(x * x, -1) + norm_eps)`` ``[T, 1]``,
+      ``L = x @ hc_fn.T`` and ``g`` the output gradient:
+      ``grad_x = (g * r) @ hc_fn - x * r**3 * sum(g * L, -1) / F`` ``[T, F]``
+      and ``grad_hc_fn = (g * r).T @ x`` ``[C, F]``.
+    """
+    rsqrt = torch.rsqrt(x.square().mean(-1, keepdim=True) + norm_eps)
+    return F.linear(x, hc_fn) * rsqrt
+
+
+@kernel_override("deepseek_v4_hc_pre_reduce")
+def _hc_pre_reduce(
+    x: torch.Tensor, pre: torch.Tensor, *, out_dtype: torch.dtype
+) -> torch.Tensor:
+    """Weighted sum of the HC branches: ``y[t] = sum_m pre[t, m] * x[t, m]``.
+
+    Kernel contract (M = hc_mult):
+
+    - Inputs: ``x`` ``[T, M, D]``, the HC branches cast to float32 by the
+      caller; ``pre`` ``[T, M]`` float32 (from ``HcSplitSinkhorn``).
+    - Output: ``y`` ``[T, D]`` in ``out_dtype`` (the stream dtype, bf16 in
+      mixed-precision training). Products and the sum over ``m`` are float32;
+      the result is rounded once to ``out_dtype``.
+    - Backward: with ``g`` the output gradient promoted to float32,
+      ``grad_x[t, m] = pre[t, m] * g[t]`` ``[T, M, D]`` and
+      ``grad_pre[t, m] = sum_d g[t, d] * x[t, m, d]`` ``[T, M]``, in float32.
+    """
+    return torch.sum(pre.unsqueeze(-1) * x, dim=-2).to(out_dtype)
 
 
 class HcPre(Module):
@@ -110,13 +191,42 @@ class HcPre(Module):
         """
         shape, dtype = x.size(), x.dtype
         x = x.flatten(-2).float()
-        rsqrt = torch.rsqrt(x.square().mean(-1, keepdim=True) + self.norm_eps)
-        mixes = F.linear(x, self.hc_fn.float()) * rsqrt
+        mixes = _hc_pre_mixes(x, self.hc_fn.float(), norm_eps=self.norm_eps)
         pre, post, comb = self.sinkhorn(
             mixes.float(), self.hc_scale.float(), self.hc_base.float()
         )
-        y = torch.sum(pre.unsqueeze(-1) * x.view(shape), dim=-2)
-        return y.to(dtype), post, comb
+        return _hc_pre_reduce(x.view(shape), pre, out_dtype=dtype), post, comb
+
+
+@kernel_override("deepseek_v4_hc_post")
+def _hc_post(
+    x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor
+) -> torch.Tensor:
+    """HC post mixing: ``y[t, j] = post[t, j] * x[t] + sum_i comb[t, i, j] * residual[t, i]``.
+
+    Kernel contract (M = hc_mult):
+
+    - Inputs: ``x`` ``[T, D]`` and ``residual`` ``[T, M, D]`` in the stream
+      dtype (bf16 in mixed-precision training); ``post`` ``[T, M]`` and
+      ``comb`` ``[T, M, M]`` in float32 (from ``HcPre``).
+    - Output: ``[T, M, D]`` in ``x.dtype``. Both products and the sum over
+      ``i`` are float32 (the bf16 operands are promoted exactly), the two
+      terms are added in float32, and the result is rounded once to
+      ``x.dtype``.
+    - Backward: gradients for all four inputs. With ``g`` the output gradient
+      promoted to float32: ``grad_x[t] = sum_j post[t, j] * g[t, j]`` and
+      ``grad_residual[t, i] = sum_j comb[t, i, j] * g[t, j]``, each summed in
+      float32 and rounded once to its input's dtype;
+      ``grad_post[t, j] = sum_d g[t, j, d] * x[t, d]`` and
+      ``grad_comb[t, i, j] = sum_d g[t, j, d] * residual[t, i, d]`` in
+      float32.
+    """
+    # Sum over the residual's branch axis i: dim 1 of the [T, M, M, D] product
+    # (dim 2 in the reference's [B, S, M, M, D] layout).
+    y = post.unsqueeze(-1) * x.unsqueeze(-2) + torch.sum(
+        comb.unsqueeze(-1) * residual.unsqueeze(-2), dim=1
+    )
+    return y.type_as(x)
 
 
 class HcPost(Module):
@@ -141,13 +251,7 @@ class HcPost(Module):
         Returns:
             Hidden states of shape ``[T, hc_mult, D]``.
         """
-        # y[j] = post[j] * x + sum_i comb[i, j] * residual[i]: sum over the
-        # residual's branch axis (dim 1 of the [T, hc_mult, hc_mult, D] product;
-        # dim 2 in the reference's [B, S, hc_mult, hc_mult, D] layout).
-        y = post.unsqueeze(-1) * x.unsqueeze(-2) + torch.sum(
-            comb.unsqueeze(-1) * residual.unsqueeze(-2), dim=1
-        )
-        return y.type_as(x)
+        return _hc_post(x, residual, post, comb)
 
 
 class HcHead(Module):

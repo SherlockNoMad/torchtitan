@@ -6,7 +6,8 @@
 
 # imported from black-forest-labs/FLUX
 # Shape suffixes: B = batch, L = per-sample sequence, T = packed tokens,
-# D = feature dimension, H = heads, K = query/key head dimension, V = value dimension.
+# D = feature dimension, H = heads, K = query/key head dimension, V = value dimension,
+# F = MLP hidden dimension.
 import math
 from dataclasses import dataclass, field
 
@@ -15,6 +16,7 @@ import torch
 from einops import rearrange
 from torch import nn, Tensor
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.models.base.module import Module, Sequential
@@ -25,10 +27,13 @@ from torchtitan.models.common.attention import (
     VarlenInnerAttention,
 )
 from torchtitan.models.common.linear import Linear
-from torchtitan.models.common.nn_modules import GELU, LayerNorm, RMSNorm
+from torchtitan.models.common.nn_modules import GELU, RMSNorm
 
 DP = MeshAxisName.DP
 CP = MeshAxisName.CP
+
+# eps of the parameter-free LayerNorm in every adaLN modulation, as in FLUX.
+_ADALN_NORM_EPS = 1e-6
 
 
 @spmd.local_map(
@@ -120,7 +125,31 @@ def rope(pos: Tensor, dim: int, theta: int) -> Tensor:
     return out.float()
 
 
+@kernel_override("flux_apply_rope")
 def apply_rope(xq: Tensor, xk: Tensor, freqs_cis: Tensor) -> tuple[Tensor, Tensor]:
+    """Rotate each channel pair of the queries and keys by its 2x2 RoPE matrix.
+
+    Kernel contract:
+
+    - Inputs: ``xq`` and ``xk`` ``[B, L, H, K]`` (bf16 in mixed-precision
+      training; any strides). ``freqs_cis`` ``[B, L, 1, K / 2, 2, 2]`` from
+      ``EmbedND``: one 2x2 matrix ``M = freqs_cis[b, l, 0, p]`` per token and
+      channel pair, float32 as built, bf16 when FSDP casts the block inputs to
+      the parameter dtype (the Flux recipes).
+    - Outputs: contiguous tensors in the shapes and dtypes of ``xq`` and
+      ``xk``. For each head and pair ``(x0, x1) = (x[..., 2p], x[..., 2p + 1])``,
+      with ``x`` and ``M`` promoted to float32::
+
+          out[..., 2p + i] = M[i, 0] * x0 + M[i, 1] * x1    (i = 0, 1)
+
+      Both products are rounded to float32 before the float32 sum (no fused
+      multiply-add); the sum is rounded once to the input dtype.
+    - Backward: the gradients of ``xq`` and ``xk``. With ``g`` the output
+      gradient promoted to float32, ``grad_x[..., 2p + j] = M[0, j] *
+      g[..., 2p] + M[1, j] * g[..., 2p + 1]`` (the transpose), with the same
+      float32 rounding, rounded once to the input dtype. ``freqs_cis`` is
+      built from token positions and gets no gradient.
+    """
     xq_ = xq.float().reshape(*xq.shape[:-1], -1, 1, 2)
     xk_ = xk.float().reshape(*xk.shape[:-1], -1, 1, 2)
     xq_out = freqs_cis[..., 0] * xq_[..., 0] + freqs_cis[..., 1] * xq_[..., 1]
@@ -200,6 +229,47 @@ class MLPEmbedder(Module):
         return self.out_layer(self.silu(self.in_layer(x)))
 
 
+@kernel_override("flux_qkv_split_qk_norm")
+def _split_qkv_and_qk_norm(
+    qkv: Tensor,
+    query_weight_K: Tensor,
+    key_weight_K: Tensor,
+    *,
+    num_heads: int,
+    query_eps: float | None,
+    key_eps: float | None,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Split the fused qkv projection into heads and RMS-normalize q and k.
+
+    Kernel contract:
+
+    - Inputs: ``qkv`` ``[B, L, 3 * H * K]`` (bf16 in mixed-precision training;
+      in the single-stream blocks a strided view of ``linear1``'s output),
+      channels ordered (q, k, v), then head, then K; ``query_weight_K`` and
+      ``key_weight_K`` ``[K]``; ``H = num_heads``.
+    - Outputs: ``q_BLHK``, ``k_BLHK``, ``v_BLHV``, each ``[B, L, H, K]`` in
+      ``qkv``'s dtype. ``v_BLHV`` is its channels of ``qkv`` (a view in eager;
+      a copy is allowed). ``q_BLHK`` is contiguous and equal to
+      ``torch.nn.functional.rms_norm(q, (K,), query_weight_K, query_eps)``
+      over K: statistics and normalization in float32, rounded once to the
+      ``qkv`` dtype; ``k_BLHK`` likewise with ``key_weight_K`` and ``key_eps``.
+    - Backward: the gradients of ``qkv`` and of both weights. The ``qkv``
+      gradient is contiguous, with the q and k gradients (RMSNorm backward in
+      float32 with the forward's ``rsqrt``, rounded once) and the incoming v
+      gradient in the q, k and v channels. Each weight gradient is the
+      float32 sum over B, L and H of the output gradient times the
+      normalized input, rounded once to the weight dtype.
+    """
+    q_BLHK, k_BLHK, v_BLHV = rearrange(
+        qkv, "B L (C H K) -> C B L H K", C=3, H=num_heads
+    )
+    q_BLHK = nn.functional.rms_norm(
+        q_BLHK, (q_BLHK.shape[-1],), query_weight_K, query_eps
+    )
+    k_BLHK = nn.functional.rms_norm(k_BLHK, (k_BLHK.shape[-1],), key_weight_K, key_eps)
+    return q_BLHK.to(v_BLHV), k_BLHK.to(v_BLHV), v_BLHV
+
+
 class QKNorm(Module):
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
@@ -211,10 +281,16 @@ class QKNorm(Module):
         self.query_norm = config.query_norm.build()
         self.key_norm = config.key_norm.build()
 
-    def forward(self, q: Tensor, k: Tensor, v: Tensor) -> tuple[Tensor, Tensor]:
-        q = self.query_norm(q)
-        k = self.key_norm(k)
-        return q.to(v), k.to(v)
+    def forward(self, qkv: Tensor, *, num_heads: int) -> tuple[Tensor, Tensor, Tensor]:
+        """Split ``qkv`` ``[B, L, 3 * H * K]`` into q, k, v heads; normalize q, k."""
+        return _split_qkv_and_qk_norm(
+            qkv,
+            self.query_norm.weight,
+            self.key_norm.weight,
+            num_heads=num_heads,
+            query_eps=self.query_norm.eps,
+            key_eps=self.key_norm.eps,
+        )
 
 
 class SelfAttention(Module):
@@ -240,9 +316,7 @@ class SelfAttention(Module):
     def forward(
         self, x: Tensor, pe: Tensor, *, attention_metadata: VarlenAttentionMetadata
     ) -> Tensor:
-        qkv = self.qkv(x)
-        q, k, v = rearrange(qkv, "B L (K H D) -> K B L H D", K=3, H=self.num_heads)
-        q, k = self.norm(q, k, v)
+        q, k, v = self.norm(self.qkv(x), num_heads=self.num_heads)
         q, k = apply_rope(q, k, pe)
         x = _varlen_attention(
             self.inner_attention, q, k, v, attention_metadata=attention_metadata
@@ -257,6 +331,50 @@ class ModulationOut:
     shift: Tensor
     scale: Tensor
     gate: Tensor
+
+
+@kernel_override("flux_adaln_modulate")
+def _adaln_modulate(x_BLD: Tensor, *, scale_B1D: Tensor, shift_B1D: Tensor) -> Tensor:
+    """adaLN: ``(1 + scale) * layer_norm(x) + shift``, the norm without weight or bias.
+
+    Kernel contract:
+
+    - Inputs: ``x_BLD`` ``[B, L, D]`` (any strides), ``scale_B1D`` and
+      ``shift_B1D`` ``[B, 1, D]`` (strided views of a modulation output), all
+      in one dtype: bf16 in mixed-precision training.
+    - Output: a contiguous ``[B, L, D]`` tensor in that dtype, computed as
+      eager does, rounding to the input dtype after each step: ``n =
+      layer_norm(x)`` (mean and biased variance over D in float32, ``(x -
+      mean) * rsqrt(var + 1e-6)``, rounded once), ``a = 1 + scale``, ``m = a *
+      n``, ``out = m + shift``.
+    - Backward: the gradients of ``x_BLD``, ``scale_B1D`` and ``shift_B1D``.
+      With ``g`` the output gradient: ``grad_shift = sum_L(g)``; ``grad_scale =
+      sum_L(g * n)`` (product rounded to the input dtype); both sums
+      accumulate in float32 and round once. ``grad_x`` is the layer-norm
+      backward of ``g * a`` (rounded to the input dtype) with the float32 mean
+      and ``rsqrt`` of the forward, rounded once.
+    """
+    norm_BLD = nn.functional.layer_norm(x_BLD, (x_BLD.shape[-1],), eps=_ADALN_NORM_EPS)
+    return (1 + scale_B1D) * norm_BLD + shift_B1D
+
+
+@kernel_override("flux_gated_residual")
+def _gated_residual(x_BLD: Tensor, y_BLD: Tensor, *, gate_B1D: Tensor) -> Tensor:
+    """Add a branch output to the residual stream, scaled by its adaLN gate.
+
+    Kernel contract:
+
+    - Inputs: ``x_BLD`` (the residual stream) and ``y_BLD`` (the branch
+      output) ``[B, L, D]``, ``gate_B1D`` ``[B, 1, D]`` (a strided view of a
+      modulation output), all in one dtype: bf16 in mixed-precision training.
+    - Output: a contiguous ``[B, L, D]`` tensor ``x + gate * y`` in that dtype,
+      the product rounded to it before the sum, the sum rounded once.
+    - Backward: the gradients of all three inputs. With ``g`` the output
+      gradient: ``grad_x = g``; ``grad_y = gate * g``, rounded to the input
+      dtype; ``grad_gate = sum_L(g * y)``, the product rounded to the input
+      dtype, the sum accumulated in float32 and rounded once.
+    """
+    return x_BLD + gate_B1D * y_BLD
 
 
 class Modulation(Module):
@@ -306,18 +424,11 @@ class DoubleStreamBlock(Module):
 
         self.num_heads = config.num_heads
         self.hidden_size = config.hidden_size
-        ln_cfg = LayerNorm.Config(
-            normalized_shape=config.hidden_size,
-            elementwise_affine=False,
-            eps=1e-6,
-        )
         gelu_cfg = GELU.Config(approximate="tanh")
 
         self.img_mod = config.img_mod.build()
-        self.img_norm1 = ln_cfg.build()
         self.img_attn = config.img_attn.build()
 
-        self.img_norm2 = ln_cfg.build()
         self.img_mlp = Sequential(
             config.img_mlp_in.build(),
             gelu_cfg.build(),
@@ -325,10 +436,8 @@ class DoubleStreamBlock(Module):
         )
 
         self.txt_mod = config.txt_mod.build()
-        self.txt_norm1 = ln_cfg.build()
         self.txt_attn = config.txt_attn.build()
 
-        self.txt_norm2 = ln_cfg.build()
         self.txt_mlp = Sequential(
             config.txt_mlp_in.build(),
             gelu_cfg.build(),
@@ -365,22 +474,18 @@ class DoubleStreamBlock(Module):
         assert img_mod2 is not None
 
         # prepare image for attention
-        img_modulated = self.img_norm1(img)
-        img_modulated = (1 + img_mod1.scale) * img_modulated + img_mod1.shift
-        img_qkv = self.img_attn.qkv(img_modulated)
-        img_q, img_k, img_v = rearrange(
-            img_qkv, "B L (K H D) -> K B L H D", K=3, H=self.num_heads
+        img_modulated = _adaln_modulate(
+            img, scale_B1D=img_mod1.scale, shift_B1D=img_mod1.shift
         )
-        img_q, img_k = self.img_attn.norm(img_q, img_k, img_v)
+        img_qkv = self.img_attn.qkv(img_modulated)
+        img_q, img_k, img_v = self.img_attn.norm(img_qkv, num_heads=self.num_heads)
 
         # prepare txt for attention
-        txt_modulated = self.txt_norm1(txt)
-        txt_modulated = (1 + txt_mod1.scale) * txt_modulated + txt_mod1.shift
-        txt_qkv = self.txt_attn.qkv(txt_modulated)
-        txt_q, txt_k, txt_v = rearrange(
-            txt_qkv, "B L (K H D) -> K B L H D", K=3, H=self.num_heads
+        txt_modulated = _adaln_modulate(
+            txt, scale_B1D=txt_mod1.scale, shift_B1D=txt_mod1.shift
         )
-        txt_q, txt_k = self.txt_attn.norm(txt_q, txt_k, txt_v)
+        txt_qkv = self.txt_attn.qkv(txt_modulated)
+        txt_q, txt_k, txt_v = self.txt_attn.norm(txt_qkv, num_heads=self.num_heads)
 
         # run actual attention
         q = _local_concat_text_image_attention_states(txt_q, img_q)
@@ -396,17 +501,47 @@ class DoubleStreamBlock(Module):
         txt_attn, img_attn = local_split_text_image(attn, txt.shape[1])
 
         # calculate the img blocks
-        img = img + img_mod1.gate * self.img_attn.proj(img_attn)
-        img = img + img_mod2.gate * self.img_mlp(
-            (1 + img_mod2.scale) * self.img_norm2(img) + img_mod2.shift
+        img = _gated_residual(img, self.img_attn.proj(img_attn), gate_B1D=img_mod1.gate)
+        img = _gated_residual(
+            img,
+            self.img_mlp(
+                _adaln_modulate(img, scale_B1D=img_mod2.scale, shift_B1D=img_mod2.shift)
+            ),
+            gate_B1D=img_mod2.gate,
         )
 
         # calculate the txt blocks
-        txt = txt + txt_mod1.gate * self.txt_attn.proj(txt_attn)
-        txt = txt + txt_mod2.gate * self.txt_mlp(
-            (1 + txt_mod2.scale) * self.txt_norm2(txt) + txt_mod2.shift
+        txt = _gated_residual(txt, self.txt_attn.proj(txt_attn), gate_B1D=txt_mod1.gate)
+        txt = _gated_residual(
+            txt,
+            self.txt_mlp(
+                _adaln_modulate(txt, scale_B1D=txt_mod2.scale, shift_B1D=txt_mod2.shift)
+            ),
+            gate_B1D=txt_mod2.gate,
         )
         return img, txt
+
+
+@kernel_override("flux_cat_attn_gelu")
+def _cat_attn_and_gelu(attn_BLD: Tensor, mlp_BLF: Tensor) -> Tensor:
+    """Concatenate the attention output with the tanh-GELU of the MLP input.
+
+    Kernel contract:
+
+    - Inputs: ``attn_BLD`` ``[B, L, D]`` and ``mlp_BLF`` ``[B, L, F]``, bf16 in
+      mixed-precision training (``mlp_BLF`` is a strided view of ``linear1``'s
+      output).
+    - Output: a contiguous ``[B, L, D + F]`` tensor in the input dtype:
+      ``out[..., :D] = attn_BLD`` and ``out[..., D:] = gelu(mlp_BLF)`` with the
+      tanh approximation ``0.5 * x * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 *
+      x^3)))``, computed in float32 (as ``torch.nn.functional.gelu(...,
+      approximate="tanh")``) and rounded once to the input dtype.
+    - Backward: ``grad_attn = grad_out[..., :D]``; ``grad_mlp`` is the GELU
+      derivative at ``mlp_BLF`` times ``grad_out[..., D:]``, computed in float32
+      (as ``aten.gelu_backward(..., approximate="tanh")``) and rounded once to
+      the input dtype.
+    """
+    return torch.cat((attn_BLD, nn.functional.gelu(mlp_BLF, approximate="tanh")), dim=2)
 
 
 class SingleStreamBlock(Module):
@@ -445,13 +580,7 @@ class SingleStreamBlock(Module):
         self.norm = config.norm.build()
 
         self.hidden_size = config.hidden_size
-        self.pre_norm = LayerNorm.Config(
-            normalized_shape=config.hidden_size,
-            elementwise_affine=False,
-            eps=1e-6,
-        ).build()
 
-        self.mlp_act = GELU.Config(approximate="tanh").build()
         self.modulation = config.modulation.build()
         self.inner_attention = config.inner_attention.build()
 
@@ -464,13 +593,12 @@ class SingleStreamBlock(Module):
         attention_metadata: VarlenAttentionMetadata,
     ) -> Tensor:
         mod, _ = self.modulation(vec)
-        x_mod = (1 + mod.scale) * self.pre_norm(x) + mod.shift
+        x_mod = _adaln_modulate(x, scale_B1D=mod.scale, shift_B1D=mod.shift)
         qkv, mlp = torch.split(
             self.linear1(x_mod), [3 * self.hidden_size, self.mlp_hidden_dim], dim=-1
         )
 
-        q, k, v = rearrange(qkv, "B L (K H D) -> K B L H D", K=3, H=self.num_heads)
-        q, k = self.norm(q, k, v)
+        q, k, v = self.norm(qkv, num_heads=self.num_heads)
 
         # compute attention
         q, k = apply_rope(q, k, pe)
@@ -480,8 +608,8 @@ class SingleStreamBlock(Module):
         attn = rearrange(attn, "B L H D -> B L (H D)")
 
         # compute activation in mlp stream, cat again and run second linear layer
-        output = self.linear2(torch.cat((attn, self.mlp_act(mlp)), 2))
-        return x + mod.gate * output
+        output = self.linear2(_cat_attn_and_gelu(attn, mlp))
+        return _gated_residual(x, output, gate_B1D=mod.gate)
 
 
 class LastLayer(Module):
@@ -495,11 +623,6 @@ class LastLayer(Module):
 
     def __init__(self, config: Config):
         super().__init__()
-        self.norm_final = LayerNorm.Config(
-            normalized_shape=config.hidden_size,
-            elementwise_affine=False,
-            eps=1e-6,
-        ).build()
         self.linear = config.linear.build()
         self.adaLN_modulation = Sequential(
             nn.SiLU(),
@@ -508,6 +631,6 @@ class LastLayer(Module):
 
     def forward(self, x: Tensor, vec: Tensor) -> Tensor:
         shift, scale = self.adaLN_modulation(vec).chunk(2, dim=1)
-        x = (1 + scale[:, None, :]) * self.norm_final(x) + shift[:, None, :]
+        x = _adaln_modulate(x, scale_B1D=scale[:, None, :], shift_B1D=shift[:, None, :])
         x = self.linear(x)
         return x

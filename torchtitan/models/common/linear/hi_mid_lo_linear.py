@@ -14,6 +14,7 @@ import torch
 from torch.autograd.function import once_differentiable
 
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.linear.inplace_wgrad_accum import (
@@ -375,22 +376,23 @@ def _narrow_backward(
     return grad_input_TD, grad_weight_OD
 
 
+@kernel_override("fp32_to_bf16_split")
 # dynamic=True compiles one graph per (num_pieces, dim, cols % 16 == 0) regardless
 # of token count (plus 0- and 1-token shapes), keeping fullgraph=True within Dynamo's limit.
 @local_compile(
     "fp32_to_bf16_split", is_batch_invariant=True, is_bitwise=True, dynamic=True
 )
 def _split_into_bf16_pieces(
-    tensor: torch.Tensor, num_pieces: int, dim: int
+    x_TO: torch.Tensor, num_pieces: int, dim: int
 ) -> torch.Tensor:
     """Split an fp32 tensor into bf16 pieces that sum back to it, [hi, mid] or [hi, mid, lo], and
     concatenate them along ``dim``.
 
     Args:
-        tensor: 2D fp32 tensor to split, [rows, cols].
+        x_TO: 2D fp32 tensor to split, [T, O] (rows, cols).
         num_pieces: 2 stops after the second piece: about 16 of the 24 significant bits, off
             by 1e-7 below. 3 keeps all: exact (for |x| >= 2^-110).
-        dim: 0 stacks the P pieces along rows, [P * rows, cols]; 1 along columns, [rows, P * cols].
+        dim: 0 stacks the P pieces along rows, [P * T, O]; 1 along columns, [T, P * O].
 
     Example, x = 0.1:
         hi  = nearest bf16 to x            =  0.100097656   (a bit too big)
@@ -401,15 +403,25 @@ def _split_into_bf16_pieces(
     each piece rounded to the nearest bf16, ties to even, hi = a0, mid = 2^-8 a1 and lo = 2^-16 a2
     bit for bit for |x| >= 2^-110. Rounding instead of truncating takes LM-head grad_weight error
     from 1.6e-5 to 8.4e-6 (GB300).
+
+    Kernel contract:
+
+    - Inputs: ``x_TO`` ``[T, O]`` float32 (``HiMidLoLinear``'s ``grad_output``);
+      ``num_pieces`` 2 or 3; ``dim`` 0 or 1.
+    - Output: bf16, ``[P * T, O]`` for ``dim == 0``, ``[T, P * O]`` for ``dim == 1``. Each
+      piece is rounded to the nearest bf16, ties to even, and subtracted in fp32 after an
+      exact upcast.
+    - Backward: none; it runs in ``HiMidLoLinear``'s backward on a tensor that takes no
+      gradient.
     """
     # Adds a Dynamo guard on cols % 16 == 0: with dynamic=True, Inductor emits vectorized
     # stores only behind that guard (~1.45x faster than scalar stores).
     # TODO: remove once pytorch/pytorch#203678 lands.
-    if tensor.shape[-1] % 16 == 0:
+    if x_TO.shape[-1] % 16 == 0:
         pass
 
-    hi = tensor.to(torch.bfloat16)
-    rest = tensor - _upcast_to_fp32_by_shift(hi)
+    hi = x_TO.to(torch.bfloat16)
+    rest = x_TO - _upcast_to_fp32_by_shift(hi)
     if num_pieces == 2:
         return torch.cat([hi, rest.to(torch.bfloat16)], dim=dim)
     mid = rest.to(torch.bfloat16)

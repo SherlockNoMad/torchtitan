@@ -15,6 +15,7 @@ import torch_remat as remat
 
 from torchtitan.config.function import Function
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile, LocalCompileConfig
 from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
 from torchtitan.distributed.spmd_types import (
@@ -59,6 +60,51 @@ from .vision_encoder import KimiK3VisionEncoder
 # N = attention-residual entries.
 
 
+@kernel_override("attention_residual")
+# N grows across attention-residual blocks, so keep one shape-polymorphic graph.
+@local_compile(
+    "attention_residual", is_batch_invariant=True, is_bitwise=False, dynamic=True
+)
+def _attention_residual(
+    partial_block_TD: torch.Tensor | None,
+    block_residual_TND: torch.Tensor,
+    projection_weight_1D: torch.Tensor,
+    norm_weight_D: torch.Tensor,
+    *,
+    eps: float,
+) -> torch.Tensor:
+    """Attend over the block-residual entries in FP32.
+
+    Kernel contract:
+
+    - Inputs: ``partial_block_TD`` ``[T, D]``, the current partial block,
+      appended as the last entry, or None in a block's first layer;
+      ``block_residual_TND`` ``[T, N, D]``, the block residual (N entries so
+      far); ``projection_weight_1D`` ``[1, D]``, the residual projection's
+      weight; ``norm_weight_D`` ``[D]``, the residual RMSNorm's weight; ``eps``,
+      the RMSNorm's eps. Activations and weights in the model dtype (bf16).
+    - Output: ``[T, D]`` in the entries' dtype. With ``v`` the entries in
+      float32, ``k = v * rsqrt(mean(v * v, -1) + eps)``, ``scores_TN =
+      sum_D(k * norm_weight_D * projection_weight_1D)`` and ``p_TN =
+      softmax_N(scores_TN)``, the output is ``sum_N(p_TN * v)``, rounded once.
+    - Backward: the gradients of both entry inputs and of both weights, in
+      their dtypes.
+    """
+    values_TND = (
+        block_residual_TND
+        if partial_block_TD is None
+        else torch.cat((block_residual_TND, partial_block_TD.unsqueeze(1)), dim=1)
+    )
+    values_float = values_TND.float()
+    variance = values_float.pow(2).mean(dim=-1, keepdim=True)
+    keys_TND = values_float * torch.rsqrt(variance + eps)
+    score_weight_D = norm_weight_D.float() * projection_weight_1D.squeeze(0).float()
+    scores_TN = (keys_TND * score_weight_D).sum(dim=-1)
+    probs_TN1 = torch.softmax(scores_TN, dim=-1).unsqueeze(-1)
+    output_TD = (probs_TN1 * values_float).sum(dim=1)
+    return output_TD.to(values_TND.dtype)
+
+
 class AttentionResidual(Function[torch.Tensor]):
     """Configurable callable for Kimi K3 attention residual aggregation."""
 
@@ -69,10 +115,6 @@ class AttentionResidual(Function[torch.Tensor]):
     def __init__(self, config: Config) -> None:
         pass
 
-    # N grows across attention-residual blocks, so keep one shape-polymorphic graph.
-    @local_compile(
-        "attention_residual", is_batch_invariant=True, is_bitwise=False, dynamic=True
-    )
     def __call__(
         self,
         partial_block_TD: torch.Tensor | None,
@@ -82,20 +124,13 @@ class AttentionResidual(Function[torch.Tensor]):
     ) -> torch.Tensor:
         """Apply Kimi's block-level attention residual in FP32."""
         assert norm.eps is not None
-
-        values_TND = (
-            block_residual_TND
-            if partial_block_TD is None
-            else torch.cat((block_residual_TND, partial_block_TD.unsqueeze(1)), dim=1)
+        return _attention_residual(
+            partial_block_TD,
+            block_residual_TND,
+            projection.weight,
+            norm.weight,
+            eps=norm.eps,
         )
-        values_float = values_TND.float()
-        variance = values_float.pow(2).mean(dim=-1, keepdim=True)
-        keys_TND = values_float * torch.rsqrt(variance + norm.eps)
-        score_weight_D = norm.weight.float() * projection.weight.squeeze(0).float()
-        scores_TN = (keys_TND * score_weight_D).sum(dim=-1)
-        probs_TN1 = torch.softmax(scores_TN, dim=-1).unsqueeze(-1)
-        output_TD = (probs_TN1 * values_float).sum(dim=1)
-        return output_TD.to(values_TND.dtype)
 
 
 class KimiK3TransformerBlock(TransformerBlock):

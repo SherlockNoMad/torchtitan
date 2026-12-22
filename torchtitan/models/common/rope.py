@@ -15,6 +15,7 @@ from typing import Literal
 import spmd_types as spmd
 import torch
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.models.base.module import Module
 
@@ -272,26 +273,6 @@ class ComplexRoPE(RoPE):
     class Config(RoPE.Config):
         pass
 
-    # Cat options: only fp32/fp16 inputs reach the stack (bf16 writes int32 pairs); they write
-    # each half with one store, instead of one masked kernel over both.
-    # No pointwise autotuning: the rotation's kernel configs can round differently (likely FMA
-    # contraction), so picking one by timing could change numerics from run to run.
-    # recompile_limit counts graphs per process; one more raises. DeepSeek-V4 calls this from
-    # 4 sites, one graph each, so its recipes compile 4. no_grad calls double that to 8. A
-    # second token count recompiles each graph with a dynamic size: up to 16. Unpacked batches
-    # and calls without positions take other paths through the compressor, and a token count
-    # that leaves one compressed entry adds a few more: up to 26 in one process. Hence 32.
-    @local_compile(
-        "rope",
-        is_batch_invariant=True,
-        is_bitwise=False,
-        recompile_limit=32,
-        options={
-            "max_pointwise_cat_inputs": 0,
-            "max_complex_pointwise_cat_inputs": 0,
-            "triton.autotune_pointwise": False,
-        },
-    )
     def forward(
         self,
         query: torch.Tensor,
@@ -300,7 +281,10 @@ class ComplexRoPE(RoPE):
         *,
         inverse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        return super().forward(query, key, positions, inverse=inverse)
+        # Traced by an enclosing compiled function (e.g. a RoPE inside another region): run
+        # the rope region, never a kernel override inside compiled code.
+        rope = _complex_rope_region if torch.compiler.is_compiling() else _complex_rope
+        return rope(query, key, positions, self.cache, inverse=inverse)
 
     def _precompute_cache(self) -> torch.Tensor:
         """Precompute complex cis values.
@@ -314,30 +298,6 @@ class ComplexRoPE(RoPE):
         angles_PF = torch.outer(positions_P, inv_freq_F).float()
         return torch.polar(torch.ones_like(angles_PF), angles_PF)  # complex64
 
-    def _reshape_cache(
-        self,
-        query: torch.Tensor,
-        positions: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Return the cache shaped for query/key broadcast.
-
-        Returns:
-            Complex cache of shape ``(T, 1, dim / 2)``; under compile, its real view
-            ``(T, 1, dim)`` with each ``(cos, sin)`` pair adjacent.
-        """
-        if positions is not None:
-            _maybe_check_max_pos(positions, max_valid_pos=self.cache.shape[0] - 1)
-        if torch.compiler.is_compiling():
-            # Gather rows of the real view, (T, 1, dim): Inductor can't load complex, so a complex
-            # gather runs as its own kernel, while a float gather fuses into the rotation.
-            return _reshape_for_broadcast(
-                torch.view_as_real(self.cache).flatten(-2), query.shape, positions
-            )
-        # Complex RoPE cache has width dim / 2 because each complex value
-        # represents a pair of real dimensions.
-        complex_query_shape = (*query.shape[:-1], query.shape[-1] // 2)
-        return _reshape_for_broadcast(self.cache, complex_query_shape, positions)
-
     @staticmethod
     def apply_rotary_emb(
         query: torch.Tensor,
@@ -350,7 +310,7 @@ class ComplexRoPE(RoPE):
         if torch.compiler.is_compiling():
             # Inductor can't compile a complex multiply, so rotate in real arithmetic: it fuses
             # with the casts, within 1 bf16 ulp of eager. Eager keeps the complex ops.
-            # _reshape_cache hands over the real view, gathered as floats; direct callers may
+            # _complex_cache_rows hands over the real view, gathered as floats; direct callers may
             # still pass the complex cache.
             if rope_cache.is_complex():
                 cache = torch.view_as_real(rope_cache)
@@ -375,6 +335,96 @@ class ComplexRoPE(RoPE):
         xk_ = torch.view_as_complex(key.float().reshape(*key.shape[:-1], -1, 2))
         key_out = torch.view_as_real(xk_ * rope_cache).flatten(-2).type_as(key)
         return query_out, key_out
+
+
+def _complex_cache_rows(
+    cache: torch.Tensor,
+    query: torch.Tensor,
+    positions: torch.Tensor | None,
+) -> torch.Tensor:
+    """Return each token's row of the complex ``cache``, shaped for query/key broadcast.
+
+    Returns:
+        Complex cache of shape ``(T, 1, dim / 2)``; under compile, its real view
+        ``(T, 1, dim)`` with each ``(cos, sin)`` pair adjacent.
+    """
+    if positions is not None:
+        _maybe_check_max_pos(positions, max_valid_pos=cache.shape[0] - 1)
+    if torch.compiler.is_compiling():
+        # Gather rows of the real view, (T, 1, dim): Inductor can't load complex, so a complex
+        # gather runs as its own kernel, while a float gather fuses into the rotation.
+        return _reshape_for_broadcast(
+            torch.view_as_real(cache).flatten(-2), query.shape, positions
+        )
+    # Complex RoPE cache has width dim / 2 because each complex value
+    # represents a pair of real dimensions.
+    complex_query_shape = (*query.shape[:-1], query.shape[-1] // 2)
+    return _reshape_for_broadcast(cache, complex_query_shape, positions)
+
+
+# Cat options: only fp32/fp16 inputs reach the stack (bf16 writes int32 pairs); they write
+# each half with one store, instead of one masked kernel over both.
+# No pointwise autotuning: the rotation's kernel configs can round differently (likely FMA
+# contraction), so picking one by timing could change numerics from run to run.
+# recompile_limit counts graphs per process; one more raises. DeepSeek-V4 calls this from
+# 4 sites, one graph each, so its recipes compile 4. no_grad calls double that to 8. A
+# second token count recompiles each graph with a dynamic size: up to 16. Unpacked batches
+# and calls without positions take other paths through the compressor, and a token count
+# that leaves one compressed entry adds a few more: up to 26 in one process. Hence 32.
+@local_compile(
+    "rope",
+    is_batch_invariant=True,
+    is_bitwise=False,
+    recompile_limit=32,
+    options={
+        "max_pointwise_cat_inputs": 0,
+        "max_complex_pointwise_cat_inputs": 0,
+        "triton.autotune_pointwise": False,
+    },
+)
+def _complex_rope_region(
+    query: torch.Tensor,
+    key: torch.Tensor | None,
+    positions: torch.Tensor | None,
+    cache: torch.Tensor,
+    *,
+    inverse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Rotate the query (and key) by each token's row of the complex RoPE cache.
+
+    ``ComplexRoPE.forward``, with the module's ``cache`` buffer passed in.
+
+    Kernel contract (``complex_rope``), with ``R`` the rotary width:
+
+    - ``query``: ``[T, N, R]`` (bf16 in training), ``N`` the rank-local
+      heads; it may be a strided view, such as the last ``R`` columns of
+      wider rows. ``key``: ``[T, K, R]`` in the same dtype, or ``None``.
+    - ``positions``: int64 ``[T]``, or ``None`` for ``0 .. T-1``.
+    - ``cache``: complex64 ``[max_context_length, R / 2]``,
+      ``exp(i * position * inv_freq)``; it does not require grad.
+    - Each pair ``(x[2j], x[2j + 1])`` of ``query`` and ``key``, upcast to
+      float32 as ``x[2j] + i * x[2j + 1]``, is multiplied by
+      ``cache[positions[t], j]`` (by its conjugate if ``inverse``) and cast
+      once to the input dtype. Eager runs one complex64 multiply; compiled,
+      the region rotates in real float32 arithmetic, within 1 bf16 ulp of it.
+    - Returns ``out_query`` if ``key`` is ``None``, else
+      ``(out_query, out_key)``.
+    - Backward: for each of ``query`` and ``key``, the output gradient upcast
+      to float32 and rotated by the opposite angle, cast once to the input
+      dtype. ``cache`` and ``positions`` get no gradient.
+    - Not covered: DeepSeek-V3's ``mla_qk`` and Muse Spark's
+      ``muse_spark_attention_qk`` call ``_complex_rope_region`` directly (map
+      those names), as does ``ComplexRoPE.forward`` traced by an enclosing
+      compiled function.
+    """
+    rope_cache = _complex_cache_rows(cache, query, positions)
+    return ComplexRoPE.apply_rotary_emb(query, key, rope_cache, inverse=inverse)
+
+
+# Declared above the region, so an active kernel replaces it. Compiled callers (DeepSeek-V3's
+# mla_qk, Muse Spark's attention region, ComplexRoPE.forward when traced) run
+# _complex_rope_region instead: no kernel runs inside a still-compiled region.
+_complex_rope = kernel_override("complex_rope")(_complex_rope_region)
 
 
 class _RotatePairs(torch.autograd.Function):
@@ -453,7 +503,9 @@ class ComplexVisionRoPE(RoPE):
                     "ComplexVisionRoPE does not support frequency scaling."
                 )
 
+    # No local_compile region covers this rotation: RoPE.forward runs eagerly.
     @staticmethod
+    @kernel_override("complex_vision_rope")
     def apply_rotary_emb(
         query: torch.Tensor,
         key: torch.Tensor | None,
@@ -461,6 +513,30 @@ class ComplexVisionRoPE(RoPE):
         *,
         inverse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Rotate the vision query and key by the per-token 2D rotation.
+
+        Kernel contract (``complex_vision_rope``), with ``Dh`` the head dim:
+
+        - ``query``: ``[T, H, Dh]`` (bf16 in training), ``H`` the rank-local
+          heads. ``key``: the same shape and dtype, or ``None``.
+        - ``rope_cache``: complex64 ``[T, 1, Dh / 2]`` from ``_reshape_cache``,
+          one unit rotation ``c + i s`` per adjacent pair ``(x[2j], x[2j + 1])``
+          and token (the column/row layout is already applied), broadcast
+          over heads; it does not require grad.
+        - Each of ``query`` and ``key`` becomes, in float32,
+          ``out[2j] = x[2j] * c[j] - x[2j + 1] * s[j]`` and
+          ``out[2j + 1] = x[2j] * s[j] + x[2j + 1] * c[j]`` with ``x`` upcast
+          to float32 (one complex64 multiply), cast once to the input dtype.
+          Eager CUDA rounds the ``s`` products to float32 and fuses the ``c``
+          products: ``fma(x[2j], c, -(x[2j + 1] * s))`` and
+          ``fma(x[2j + 1], c, x[2j] * s)``.
+          ``inverse=True`` rotates by ``conj(rope_cache)`` (``s -> -s``).
+        - Returns ``out_query`` if ``key`` is ``None``, else
+          ``(out_query, out_key)``.
+        - Backward: for each of ``query`` and ``key``, the output gradient
+          upcast to float32 and rotated by the conjugate (the same formula
+          with ``s -> -s``), cast once to the input dtype.
+        """
         return ComplexRoPE.apply_rotary_emb(query, key, rope_cache, inverse=inverse)
 
     def _precompute_cache(self) -> torch.Tensor:
@@ -500,15 +576,6 @@ class CosSinRoPE(RoPE):
     class Config(RoPE.Config):
         pass
 
-    # combo_kernels rotates q and k in one launch. Inductor leaves tensors over 51.2M
-    # elements out, judged at compile time: a dynamic-T graph compiled at small T combines
-    # q and k at every T. Disabled on ROCm: MI350X CI diverges run-to-run on gpt_oss.
-    @local_compile(
-        "rope",
-        is_batch_invariant=True,
-        is_bitwise=False,
-        options={"combo_kernels": torch.version.hip is None},
-    )
     def forward(
         self,
         query: torch.Tensor,
@@ -517,7 +584,10 @@ class CosSinRoPE(RoPE):
         *,
         inverse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        return super().forward(query, key, positions, inverse=inverse)
+        # Subclasses with their own cache rows or rotation (MRoPE) override forward too.
+        # Traced by an enclosing compiled function: the region, as in ComplexRoPE.forward.
+        rope = _cos_sin_rope_region if torch.compiler.is_compiling() else _cos_sin_rope
+        return rope(query, key, positions, self.cache, inverse=inverse)
 
     def _precompute_cache(self) -> torch.Tensor:
         """Precompute cos/sin values.
@@ -535,20 +605,6 @@ class CosSinRoPE(RoPE):
         angles_PF = torch.outer(positions_P, inv_freq_F).float()
         angles_PD = torch.cat([angles_PF, angles_PF], dim=-1)
         return torch.cat([angles_PD.cos(), angles_PD.sin()], dim=-1)
-
-    def _reshape_cache(
-        self,
-        query: torch.Tensor,
-        positions: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Return cos/sin cache shaped for query/key broadcast.
-
-        Returns:
-            Cache of shape ``(T, 1, dim * 2)``.
-        """
-        if positions is not None:
-            _maybe_check_max_pos(positions, max_valid_pos=self.cache.shape[0] - 1)
-        return _reshape_for_broadcast(self.cache, query.shape, positions)
 
     @staticmethod
     def apply_rotary_emb(
@@ -581,6 +637,75 @@ class CosSinRoPE(RoPE):
         return torch.cat((-x2, x1), dim=-1)
 
 
+def _cos_sin_cache_rows(
+    cache: torch.Tensor,
+    query: torch.Tensor,
+    positions: torch.Tensor | None,
+) -> torch.Tensor:
+    """Return each token's row of the cos/sin ``cache``, shaped for query/key broadcast.
+
+    Returns:
+        Cache of shape ``(T, 1, dim * 2)``.
+    """
+    if positions is not None:
+        _maybe_check_max_pos(positions, max_valid_pos=cache.shape[0] - 1)
+    return _reshape_for_broadcast(cache, query.shape, positions)
+
+
+# combo_kernels rotates q and k in one launch. Inductor leaves tensors over 51.2M
+# elements out, judged at compile time: a dynamic-T graph compiled at small T combines
+# q and k at every T. Disabled on ROCm: MI350X CI diverges run-to-run on gpt_oss.
+@local_compile(
+    "rope",
+    is_batch_invariant=True,
+    is_bitwise=False,
+    options={"combo_kernels": torch.version.hip is None},
+)
+def _cos_sin_rope_region(
+    query: torch.Tensor,
+    key: torch.Tensor | None,
+    positions: torch.Tensor | None,
+    cache: torch.Tensor,
+    *,
+    inverse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Rotate the query (and key) by each token's row of the cos/sin RoPE cache.
+
+    ``CosSinRoPE.forward``, with the module's ``cache`` buffer passed in.
+
+    Kernel contract (``cos_sin_rope``), with ``R`` the rotary width:
+
+    - ``query``: ``[T, N, R]`` (bf16 in training), ``N`` the rank-local
+      heads; it may be a strided view. ``key``: ``[T, K, R]`` in the same
+      dtype, or ``None``.
+    - ``positions``: int64 ``[T]``, or ``None`` for ``0 .. T-1``.
+    - ``cache``: float32 ``[max_context_length, 2 * R]``, each position's
+      ``cos`` then ``sin`` (each frequency twice); it does not require grad.
+    - With ``cos``, ``sin`` the token's row at ``positions[t]``, each of
+      ``query`` and ``key`` becomes ``out = x * cos + rotate_half(x) * sin``
+      with ``x`` upcast to float32 and
+      ``rotate_half(x) = cat(-x[..., R/2:], x[..., :R/2])``, cast once to the
+      input dtype. Eager rounds both products to float32 before the add.
+    - Returns ``out_query`` if ``key`` is ``None``, else
+      ``(out_query, out_key)``. ``inverse=True`` raises
+      ``NotImplementedError``.
+    - Backward: ``grad = g * cos + rotate_half_t(g * sin)`` for each of
+      ``query`` and ``key``, with ``g`` the output gradient in float32 and
+      ``rotate_half_t(y) = cat(y[..., R/2:], -y[..., :R/2])``, cast once to
+      the input dtype. ``cache`` and ``positions`` get no gradient.
+    - Not covered: ``CosSinRoPE.forward`` traced by an enclosing compiled
+      function (DeepSeek-V3's and Muse Spark's module paths with a
+      ``CosSinRoPE``) calls ``_cos_sin_rope_region``.
+    """
+    rope_cache = _cos_sin_cache_rows(cache, query, positions)
+    return CosSinRoPE.apply_rotary_emb(query, key, rope_cache, inverse=inverse)
+
+
+# Declared above the region, so an active kernel replaces it. Compiled callers run
+# _cos_sin_rope_region instead: no kernel runs inside a still-compiled region.
+_cos_sin_rope = kernel_override("cos_sin_rope")(_cos_sin_rope_region)
+
+
 class CosSinVisionRoPE(RoPE):
     """2D Rotary Position Embedding for Vision Transformer.
 
@@ -598,7 +723,9 @@ class CosSinVisionRoPE(RoPE):
             if self.scaling is not None:
                 raise ValueError("CosSinVisionRoPE does not support frequency scaling.")
 
+    # No local_compile region covers this rotation: RoPE.forward runs eagerly.
     @staticmethod
+    @kernel_override("cos_sin_vision_rope")
     def apply_rotary_emb(
         query: torch.Tensor,
         key: torch.Tensor | None,
@@ -606,6 +733,28 @@ class CosSinVisionRoPE(RoPE):
         *,
         inverse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Rotate the vision query and key by the 2D cos/sin cache.
+
+        Kernel contract (``cos_sin_vision_rope``), with ``Dh`` the head dim:
+
+        - ``query``: ``[T, H, Dh]`` (bf16 in training), ``H`` the rank-local
+          heads. ``key``: the same shape and dtype, or ``None``.
+        - ``rope_cache``: float32 ``[T, 1, 2 * Dh]`` from ``_reshape_cache``,
+          ``cos = rope_cache[..., :Dh]`` and ``sin = rope_cache[..., Dh:]``,
+          broadcast over heads; it does not require grad.
+        - Each of ``query`` and ``key`` becomes, in float32,
+          ``out = x * cos + rotate_half(x) * sin`` with ``x`` upcast to
+          float32 and ``rotate_half(x) = cat(-x[..., Dh/2:], x[..., :Dh/2])``,
+          cast once to the input dtype. Eager rounds both products to float32
+          before the add.
+        - Returns ``out_query`` if ``key`` is ``None``, else
+          ``(out_query, out_key)``. ``inverse=True`` raises
+          ``NotImplementedError``.
+        - Backward: ``grad = g * cos + rotate_half_t(g * sin)`` for each of
+          ``query`` and ``key``, with ``g`` the output gradient in float32,
+          ``rotate_half_t(y) = cat(y[..., Dh/2:], -y[..., :Dh/2])``, summed in
+          float32 and cast once to the input dtype.
+        """
         return CosSinRoPE.apply_rotary_emb(query, key, rope_cache, inverse=inverse)
 
     def _precompute_cache(self) -> torch.Tensor:

@@ -20,6 +20,7 @@ import torch
 import torch.nn.functional as F
 import torch_remat as remat
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.models.base.module import Module
 
@@ -37,6 +38,7 @@ _ACTIVATION_PARAMETERS: dict[str, frozenset[str]] = {
 }
 
 
+@kernel_override("mask_padded_routes")
 @local_compile(
     "dist_moe_padded_route_mask",
     is_batch_invariant=True,
@@ -48,6 +50,17 @@ def _mask_padded_routes(
     topk_scores_TK: torch.Tensor,
     padding_mask_T: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Give the routes of padding tokens expert id -1 and score 0.
+
+    Kernel contract:
+
+    - Inputs: ``topk_expert_ids_TK`` ``[T, K]`` integer, each token's top-k
+      expert ids; ``topk_scores_TK`` ``[T, K]`` floating point, their scores
+      (may require grad); ``padding_mask_T`` ``[T]`` bool, True for padding.
+    - Outputs: ``(ids, scores)``, ``[T, K]`` each in its input's dtype: the
+      padding rows set to -1 and 0, the other rows copied bit for bit.
+    - Backward: the scores' gradient, zero on padding rows; the ids take none.
+    """
     padding_mask_TK = padding_mask_T.unsqueeze(-1)
     return (
         topk_expert_ids_TK.masked_fill(padding_mask_TK, -1),

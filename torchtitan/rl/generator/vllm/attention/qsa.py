@@ -41,6 +41,7 @@ from torchtitan.models.common.attn_gym import (
     PagedKV,
     require_attn_gym,
 )
+from torchtitan.models.qwen3_5.model import _offset_rmsnorm_region
 from torchtitan.models.qwen3_8_flash_next.attention import QSAIndexer, QSAInnerAttention
 from torchtitan.rl.generator.local_compile import inference_local_compile
 from torchtitan.rl.generator.vllm.attention.query_positions import vllm_query_positions
@@ -302,8 +303,14 @@ class VLLMQSAIndexer(QSAIndexer):
         query_TC, raw_key_TK = qk_TC.split(
             (self.num_heads * self.head_dim, self.head_dim), -1
         )
+        # This function always runs compiled: the norms run the offset_rmsnorm region,
+        # not OffsetRMSNorm's kernel override, and _rotate's MRoPE runs its rope region.
         query_THK = self._rotate(
-            self.q_layernorm(query_TC.unflatten(-1, (self.num_heads, self.head_dim))),
+            _offset_rmsnorm_region(
+                query_TC.unflatten(-1, (self.num_heads, self.head_dim)),
+                self.q_layernorm.weight,
+                eps=self.q_layernorm.eps,
+            ),
             positions,
         )
         rows_T = torch.arange(num_tokens, device=qk_TC.device)
@@ -329,7 +336,9 @@ class VLLMQSAIndexer(QSAIndexer):
             .to(raw_key_TK.dtype)
         )
         pooled_TK = self._rotate(
-            self.k_layernorm(pooled_TK)[:, None],
+            _offset_rmsnorm_region(
+                pooled_TK, self.k_layernorm.weight, eps=self.k_layernorm.eps
+            )[:, None],
             (position_T - self.compress_ratio + 1).clamp_min(0),
         )[:, 0]
         candidate_T = position_T // self.compress_ratio

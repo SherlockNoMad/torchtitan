@@ -27,6 +27,7 @@ from torchao.prototype.mx_formats.kernels import (
     triton_mx_block_rearrange,
 )
 
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.linear.inplace_wgrad_accum import (
@@ -57,14 +58,105 @@ InputActivationFormatForBackward = Literal["bf16", "mxfp8"]
 _INPUT_ACTIVATION_FORMATS_FOR_BACKWARD = ("bf16", "mxfp8")
 
 
-def _pad_rows(x_MK: torch.Tensor) -> tuple[torch.Tensor, int]:
+def _pad_rows(x_MK: torch.Tensor) -> torch.Tensor:
     num_rows = x_MK.shape[0]
     num_padded_rows = (
         (num_rows + _MXFP8_BLOCK_SIZE - 1) // _MXFP8_BLOCK_SIZE
     ) * _MXFP8_BLOCK_SIZE
     if num_padded_rows == num_rows:
-        return x_MK, num_rows
-    return F.pad(x_MK, (0, 0, 0, num_padded_rows - num_rows)), num_rows
+        return x_MK
+    return F.pad(x_MK, (0, 0, 0, num_padded_rows - num_rows))
+
+
+@kernel_override("mxfp8_linear_quantize_1x32")
+def _quantize_mxfp8_1x32(
+    x_MK: torch.Tensor, *, rowwise: bool, colwise: bool
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Cast a BF16 matrix to MXFP8 GEMM operands with 1x32 blocks.
+
+    Every activation and gradient cast of ``MXFP8Linear`` runs here: the
+    input for FPROP (rowwise) and for WGRAD (colwise, in forward or in
+    backward), and the output gradient for DGRAD (rowwise) and WGRAD
+    (colwise). The weight has its own 32x32 cast. A kernel replacing this
+    function must match the outputs below bit for bit. It runs inside
+    ``_MXFP8LinearFunction``, with autograd off, so it needs no backward.
+
+    Args:
+        x_MK: ``[M, K]`` BF16, any strides (for the output gradient, ``K`` is
+            the output features). ``K`` is a multiple of 32; ``M`` is any size.
+        rowwise: Produce the rowwise operand.
+        colwise: Produce the colwise operand. At least one of the two is set.
+
+    Returns:
+        ``(qdata_row_MK, qdata_col_MK, scale_row, scale_col)``. ``x`` is first
+        zero-padded to ``M_pad = ceil(M / 32) * 32`` rows, and padded rows are
+        cast like the others.
+
+        - ``qdata_row_MK``: ``[M_pad, K]`` float8_e4m3fn, row-major.
+        - ``qdata_col_MK``: ``[M_pad, K]`` float8_e4m3fn, column-major
+          (strides ``(1, M_pad)``).
+        - ``scale_row``: the ``[M_pad, K / 32]`` rowwise scales, swizzled.
+        - ``scale_col``: the ``[K, M_pad / 32]`` colwise scales (row ``k``
+          holds column ``k``'s blocks), swizzled.
+
+        Callers do not read the outputs of an orientation that was not
+        requested (this implementation returns empty tensors for them).
+
+    Cast, per block of 32 elements (along a row for rowwise, down a column for
+    colwise), all in float32: ``amax`` is the largest ``|x|`` of the block.
+    The scale is the E8M0 byte ``e`` of the smallest power of two
+    ``2^(e - 127) >= amax * float32(1 / 448)`` (RCEIL: rounded toward +inf,
+    as ``cvt.rp.satfinite.ue8m0x2.f32`` does). So ``e`` is 0 when that
+    product is at most ``2^-127``, an all-zero block included, and 255 when
+    ``amax`` is NaN or Inf. Each element is ``x * 2^(127 - e)``, which is
+    exact, cast to float8_e4m3fn rounding to nearest even and saturating at
+    +-448. Every element of a block with ``e = 255`` is ``0x7F``.
+
+    Swizzled scales are in the layout ``F.scaled_mm`` reads as
+    ``SWIZZLE_32_4_4`` (cuBLAS's block scaling factor layout). An ``[R, C]``
+    scale matrix is zero-padded to ``[R_pad, C_pad] = [ceil(R / 128) * 128,
+    ceil(C / 4) * 4]`` and returned as a contiguous ``[R_pad, C_pad]``
+    float8_e8m0fnu tensor whose bytes hold 128 x 4 tiles in row-major tile
+    order: tile ``(i, j)`` is the 512 bytes at ``(i * C_pad / 4 + j) * 512``,
+    and its element ``(r, c)`` is byte ``(r % 32) * 16 + (r // 32) * 4 + c``
+    of the tile.
+    """
+    x_MK = _pad_rows(x_MK.contiguous())
+    # TODO(anijain2305): torchao's mxfp8_quantize_2d_{1x32,32x1}_cutedsl
+    # fuse the cast and the scale swizzle into one kernel, replacing this
+    # call plus the triton_mx_block_rearrange below. Measured 2.4-3.2x
+    # faster than the pair on a GB200, bitwise identical on both outputs.
+    # Three things to settle before switching:
+    #   - They require the token count to be a multiple of 128, where this
+    #     path needs only 32. The 32 is the MX scaling granularity, and the
+    #     128 is the tcgen05 scale-tile height that scaled_mm wants either
+    #     way -- splitting the two kernels is what lets
+    #     triton_mx_block_rearrange pad the *scales* up to 128 rows and
+    #     leave the token count alone. Fusing pushes that padding onto the
+    #     activations, so a 64-token microbatch would run the quantizer and
+    #     the GEMM over 128 rows. The speedup above was measured on shapes
+    #     that already divide 128 and should not be assumed to hold once
+    #     small token counts pay for the extra rows.
+    #   - They need nvidia-cutlass-dsl and apache-tvm-ffi, which torchao
+    #     does not depend on: MXFP8 dense linears work without them today,
+    #     and switching would make them mandatory for every MXFP8 user.
+    #   - The usable cutlass-dsl range is narrow. torchao's README asks for
+    #     4.5.2; 4.6.0 changed the nvvm.cvt_packfloat* builders and breaks
+    #     torchao's CuTeDSL kernels outright.
+    # Their availability check also raises from inside the kernel, so a
+    # missing package would surface on the first forward. Gate it in
+    # MXFP8LinearTransform.transform instead, beside the torchao check.
+    qdata_row_MK, qdata_col_MK, scale_row, scale_col = mxfp8_quantize_cuda(
+        x_MK,
+        rowwise=rowwise,
+        colwise=colwise,
+        scaling_mode=_MXFP8_SCALING_MODE,
+    )
+    if rowwise:
+        scale_row = triton_mx_block_rearrange(scale_row)
+    if colwise:
+        scale_col = triton_mx_block_rearrange(scale_col)
+    return qdata_row_MK, qdata_col_MK, scale_row, scale_col
 
 
 # Adapted from torchao.prototype.moe_training.mxfp8_linear.mx_mm. This variant
@@ -126,7 +218,8 @@ class _MXFP8LinearFunction(torch.autograd.Function):
                 )
 
         input_shape = x.shape
-        x_MK, num_rows = _pad_rows(x.reshape(-1, input_shape[-1]).contiguous())
+        x_MK = x.reshape(-1, input_shape[-1])
+        num_rows = x_MK.shape[0]
         requires_wgrad = ctx.needs_input_grad[1]
         quantize_wgrad_input_in_forward = (
             requires_wgrad and input_activation_format_for_backward == "mxfp8"
@@ -135,39 +228,9 @@ class _MXFP8LinearFunction(torch.autograd.Function):
         # The save format controls both computation and saved state. BF16 mode
         # requests only the rowwise FPROP operand here; backward produces the
         # columnwise WGRAD operand from the saved BF16 input.
-        # TODO(anijain2305): torchao's mxfp8_quantize_2d_{1x32,32x1}_cutedsl
-        # fuse the cast and the scale swizzle into one kernel, replacing this
-        # call plus the triton_mx_block_rearrange below. Measured 2.4-3.2x
-        # faster than the pair on a GB200, bitwise identical on both outputs.
-        # Three things to settle before switching:
-        #   - They require the token count to be a multiple of 128, where this
-        #     path needs only 32. The 32 is the MX scaling granularity, and the
-        #     128 is the tcgen05 scale-tile height that scaled_mm wants either
-        #     way -- splitting the two kernels is what lets
-        #     triton_mx_block_rearrange pad the *scales* up to 128 rows and
-        #     leave the token count alone. Fusing pushes that padding onto the
-        #     activations, so a 64-token microbatch would run the quantizer and
-        #     the GEMM over 128 rows. The speedup above was measured on shapes
-        #     that already divide 128 and should not be assumed to hold once
-        #     small token counts pay for the extra rows.
-        #   - They need nvidia-cutlass-dsl and apache-tvm-ffi, which torchao
-        #     does not depend on: MXFP8 dense linears work without them today,
-        #     and switching would make them mandatory for every MXFP8 user.
-        #   - The usable cutlass-dsl range is narrow. torchao's README asks for
-        #     4.5.2; 4.6.0 changed the nvvm.cvt_packfloat* builders and breaks
-        #     torchao's CuTeDSL kernels outright.
-        # Their availability check also raises from inside the kernel, so a
-        # missing package would surface on the first forward. Gate it in
-        # MXFP8LinearTransform.transform instead, beside the torchao check.
-        x_qdata_row_MK, x_qdata_col_MK, x_scale_row, x_scale_col = mxfp8_quantize_cuda(
-            x_MK,
-            rowwise=True,
-            colwise=quantize_wgrad_input_in_forward,
-            scaling_mode=_MXFP8_SCALING_MODE,
+        x_qdata_row_MK, x_qdata_col_MK, x_scale_row, x_scale_col = _quantize_mxfp8_1x32(
+            x_MK, rowwise=True, colwise=quantize_wgrad_input_in_forward
         )
-        x_scale_row = triton_mx_block_rearrange(x_scale_row)
-        if quantize_wgrad_input_in_forward:
-            x_scale_col = triton_mx_block_rearrange(x_scale_col)
 
         # The 32x32 weight quantizer returns both qdata/scale pairs ready for
         # this exact BlockWise1x32 and SWIZZLE_32_4_4 B-operand contract.
@@ -260,23 +323,18 @@ class _MXFP8LinearFunction(torch.autograd.Function):
         grad_input = None
         grad_weight = None
         if ctx.requires_dgrad or ctx.requires_wgrad:
-            padded_grad_output_MN, _ = _pad_rows(grad_output_MN)
             (
                 grad_output_row_MN,
                 grad_output_col_MN,
                 grad_output_row_scales,
                 grad_output_col_scales,
-            ) = mxfp8_quantize_cuda(
-                padded_grad_output_MN,
+            ) = _quantize_mxfp8_1x32(
+                grad_output_MN,
                 rowwise=ctx.requires_dgrad,
                 colwise=ctx.requires_wgrad,
-                scaling_mode=_MXFP8_SCALING_MODE,
             )
 
             if ctx.requires_dgrad:
-                grad_output_row_scales = triton_mx_block_rearrange(
-                    grad_output_row_scales
-                )
                 grad_input_MK = F.scaled_mm(
                     grad_output_row_MN,
                     weight_qdata_dgrad_NK,
@@ -293,22 +351,14 @@ class _MXFP8LinearFunction(torch.autograd.Function):
             if ctx.requires_wgrad:
                 if ctx.input_activation_format_for_backward == "bf16":
                     assert x_hp is not None
-                    x_MK, _ = _pad_rows(
-                        x_hp.reshape(-1, ctx.input_shape[-1]).contiguous()
-                    )
-                    _, x_qdata_col_MK, _, x_scale_col = mxfp8_quantize_cuda(
-                        x_MK,
+                    _, x_qdata_col_MK, _, x_scale_col = _quantize_mxfp8_1x32(
+                        x_hp.reshape(-1, ctx.input_shape[-1]),
                         rowwise=False,
                         colwise=True,
-                        scaling_mode=_MXFP8_SCALING_MODE,
                     )
-                    x_scale_col = triton_mx_block_rearrange(x_scale_col)
 
                 assert x_qdata_col_MK is not None
                 assert x_scale_col is not None
-                grad_output_col_scales = triton_mx_block_rearrange(
-                    grad_output_col_scales
-                )
                 wgrad_scale_kwargs = dict(
                     scale_a=grad_output_col_scales,
                     scale_recipe_a=F.ScalingType.BlockWise1x32,
