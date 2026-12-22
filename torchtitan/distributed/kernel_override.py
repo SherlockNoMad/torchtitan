@@ -22,6 +22,20 @@ manager::
 Inside the block, each call to a declared function runs its kernel with the
 same arguments. Outside it, the function runs unchanged. See the "Kernel
 overrides" section of ``torchtitan/config/OVERRIDE.md``.
+
+Profilers see each call, kernel or not, tagged ``ko::<name>``, so a trace
+attributes device time to declared functions:
+
+- while the torch profiler records: the call runs in a ``ko::<name>`` range
+  (``ko::<name>:rc`` when it runs inside backward, i.e. activation
+  recompute), and the backward of each autograd node it created in a
+  ``ko::<name>:bwd`` range;
+- while an accelerator graph captures with annotations: its kernels carry
+  ``{"name": "ko::<name>"}`` (``"phase": "rc"`` inside backward), and its
+  nodes' backward kernels the same plus ``"autograd_phase": "backward"``
+  (``accelerator_graph.annotate_kernels``).
+
+Otherwise, and in code torch.compile traces, a call does no tagging work.
 """
 
 import contextlib
@@ -31,7 +45,19 @@ import logging
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any, TypeVar
 
+import torch
+
+# TODO: torch has no public query for "the profiler is recording";
+# torch.autograd.profiler._is_profiler_enabled is the flag torch.profiler sets.
+from torch.autograd import profiler as _autograd_profiler
+
+from torchtitan.distributed import accelerator_graph
+
 logger = logging.getLogger(__name__)
+
+_graphs = accelerator_graph.accelerator_graph_manager
+# Bound once: a module global is two attribute lookups cheaper per call.
+_is_compiling = torch.compiler.is_compiling
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 
@@ -44,6 +70,51 @@ _ACTIVE: dict[str, Callable[..., Any]] = {}
 
 def _qualname(fn: Callable[..., Any]) -> str:
     return f"{fn.__module__}.{fn.__qualname__}"
+
+
+def _bracket_backward(label: str, node: torch.autograd.graph.Node) -> None:
+    """Run ``node``'s backward inside a ``label`` profiler range. A leaf's
+    AccumulateGrad node is skipped: it is created once and cached, so its
+    first user would own every later accumulation."""
+    if node.name() == "torch::autograd::AccumulateGrad":
+        return
+    ranges: list[Any] = []
+
+    def pre(grad_outputs: Any) -> None:
+        ranges.append(torch.profiler.record_function(label))
+        ranges[-1].__enter__()
+
+    def post(grad_inputs: Any, grad_outputs: Any) -> None:
+        if ranges:
+            ranges.pop().__exit__(None, None, None)
+
+    node.register_prehook(pre)
+    node.register_hook(post)
+
+
+@contextlib.contextmanager
+def _profiling_tags(name: str) -> Iterator[None]:
+    """Tag one call of declared function ``name`` (module docstring)."""
+    tag = f"ko::{name}"
+    # TODO: torch has no public "inside backward" query; torch.utils.checkpoint
+    # uses this private one. Inside backward, the call is activation recompute.
+    recompute = torch._C._current_graph_task_id() != -1
+    with contextlib.ExitStack() as stack:
+        if _autograd_profiler._is_profiler_enabled:
+            stack.enter_context(
+                torch.profiler.record_function(tag + (":rc" if recompute else ""))
+            )
+            stack.enter_context(
+                torch.autograd.graph.node_creation_hook(
+                    functools.partial(_bracket_backward, tag + ":bwd")
+                )
+            )
+        stack.enter_context(
+            accelerator_graph.annotate_kernels(
+                {"name": tag, "phase": "rc"} if recompute else {"name": tag}
+            )
+        )
+        yield
 
 
 def kernel_override(name: str) -> Callable[[_F], _F]:
@@ -68,9 +139,16 @@ def kernel_override(name: str) -> Callable[[_F], _F]:
         @functools.wraps(reference)
         def wrapped(*args: Any, **kwargs: Any) -> Any:
             kernel = _ACTIVE.get(name)
-            if kernel is None:
-                return reference(*args, **kwargs)
-            return kernel(*args, **kwargs)
+            fn = reference if kernel is None else kernel
+            # is_compiling() first: torch.compile then never reads (and guards
+            # on) the two flags, so starting the profiler or a capture doesn't
+            # recompile the enclosing region.
+            if _is_compiling() or not (
+                _autograd_profiler._is_profiler_enabled or _graphs.annotating
+            ):
+                return fn(*args, **kwargs)
+            with _profiling_tags(name):
+                return fn(*args, **kwargs)
 
         return wrapped  # pyrefly: ignore [bad-return]
 
